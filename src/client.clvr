@@ -1,6 +1,6 @@
 package clever_redis
 
-import std.strings.{fromUtf8Lossy, stringBuilder}
+import std.strings.{fromUtf8Lossy, parseU64, stringBuilder}
 
 // High-level Redis RESP2/RESP3 client API (pure CleverLang, 0 unsafe, 0 extern).
 // Supports: AUTH (password-only & ACL user+pass), HELLO 3 (optional RESP3), SELECT, PING,
@@ -60,6 +60,213 @@ data RedisPubSubMsg(
   val channel: String,
   val payload: Bytes
 )
+
+// ---- v0.2.0 Options & Scan Page Types -----------------------------------------------------
+
+@derive(Eq)
+enum SetCondition {
+  None,
+  Nx,
+  Xx
+}
+
+@derive(Eq)
+enum SetExpiry {
+  None,
+  Ex(val secs: U64),
+  Px(val ms: U64),
+  KeepTtl
+}
+
+@derive(Eq)
+data SetOpts(
+  val expiry: SetExpiry,
+  val cond: SetCondition,
+  val getOld: Bool
+)
+
+fun setOpts(): SetOpts = SetOpts(SetExpiry.None, SetCondition.None, false)
+fun SetOpts.ex(this, secs: U64): SetOpts = this.copy(expiry = SetExpiry.Ex(secs))
+fun SetOpts.px(this, ms: U64): SetOpts = this.copy(expiry = SetExpiry.Px(ms))
+fun SetOpts.keepTtl(this): SetOpts = this.copy(expiry = SetExpiry.KeepTtl)
+fun SetOpts.nx(this): SetOpts = this.copy(cond = SetCondition.Nx)
+fun SetOpts.xx(this): SetOpts = this.copy(cond = SetCondition.Xx)
+fun SetOpts.get(this): SetOpts = this.copy(getOld = true)
+
+fun buildSetWithArgs(key: &String, value: &Bytes, opts: &SetOpts): Buf<Bytes> {
+  var args = Buf<Bytes>()
+  args.push(b"SET")
+  args.push(strToBytes(key))
+  args.push(bytesClone(value))
+  val exp = opts.expiry
+  when (exp) {
+    is SetExpiry.None -> {}
+    is SetExpiry.Ex -> {
+      args.push(b"EX")
+      args.push(u64ToBytes(exp.secs))
+    }
+    is SetExpiry.Px -> {
+      args.push(b"PX")
+      args.push(u64ToBytes(exp.ms))
+    }
+    is SetExpiry.KeepTtl -> {
+      args.push(b"KEEPTTL")
+    }
+  }
+  val cnd = opts.cond
+  when (cnd) {
+    is SetCondition.None -> {}
+    is SetCondition.Nx -> args.push(b"NX")
+    is SetCondition.Xx -> args.push(b"XX")
+  }
+  if (opts.getOld) {
+    args.push(b"GET")
+  }
+  args
+}
+
+fun encodeSetWith(key: &String, value: &Bytes, opts: &SetOpts): Bytes =
+  encodeCommand(buildSetWithArgs(key, value, opts))
+
+data RedisScanPage(
+  val cursor: U64,
+  val items: Buf<String>
+)
+
+fun RedisScanPage.isDone(&this): Bool = this.cursor == 0u64
+
+data RedisHScanPage(
+  val cursor: U64,
+  val entries: Buf<RedisKv>
+)
+
+fun RedisHScanPage.isDone(&this): Bool = this.cursor == 0u64
+
+data RedisZScanPage(
+  val cursor: U64,
+  val entries: Buf<RedisZEntry>
+)
+
+fun RedisZScanPage.isDone(&this): Bool = this.cursor == 0u64
+
+private fun parseScanCursor(v: &RespValue): Result<U64, RedisError> {
+  val s = v.asString() ?: return Err(redisErr(RedisErrorKind.Protocol, "SCAN cursor is not a string"))
+  val pr = parseU64(s, 10u32)
+  when (pr) {
+    is Ok -> Ok(pr.value)
+    is Err -> Err(redisErr(RedisErrorKind.Protocol, "invalid SCAN cursor: $s"))
+  }
+}
+
+// Decode a Redis SCAN / SSCAN reply `[cursor, [item1, item2, ...]]` into `RedisScanPage`.
+fun decodeScanPage(v: &RespValue): Result<RedisScanPage, RedisError> {
+  checkServerError(v)?
+  val outer = when (v) {
+    is RespValue.Array -> v.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "expected 2-element array for SCAN reply"))
+  }
+  if (outer.len() != 2u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "SCAN reply must have exactly 2 elements"))
+  }
+  val curVal = outer.get(0u64)
+  val cursor = parseScanCursor(curVal)?
+  val arrVal = outer.get(1u64)
+  val inner = when (arrVal) {
+    is RespValue.Array -> arrVal.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "SCAN items element is not an array"))
+  }
+  var items = Buf<String>()
+  for (i in 0u64 until inner.len()) {
+    val it = inner.get(i)
+    val s = it.asString() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "SCAN item is not a string"))
+    items.push(s)
+  }
+  Ok(RedisScanPage(cursor, items))
+}
+
+// Decode a Redis HSCAN reply `[cursor, [field1, val1, ...]]` into `RedisHScanPage`.
+fun decodeHScanPage(v: &RespValue): Result<RedisHScanPage, RedisError> {
+  checkServerError(v)?
+  val outer = when (v) {
+    is RespValue.Array -> v.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "expected 2-element array for HSCAN reply"))
+  }
+  if (outer.len() != 2u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "HSCAN reply must have exactly 2 elements"))
+  }
+  val curVal = outer.get(0u64)
+  val cursor = parseScanCursor(curVal)?
+  val arrVal = outer.get(1u64)
+  val inner = when (arrVal) {
+    is RespValue.Array -> arrVal.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "HSCAN entries element is not an array"))
+  }
+  if (inner.len() % 2u64 != 0u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "HSCAN returned odd number of field/value elements"))
+  }
+  var entries = Buf<RedisKv>()
+  var i = 0u64
+  while (i + 1u64 < inner.len()) decreases (inner.len() - i) {
+    val kVal = inner.get(i)
+    val vVal = inner.get(i + 1u64)
+    val k = kVal.asString() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "HSCAN field is not a string"))
+    val b = vVal.asBytes() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "HSCAN value is not bytes"))
+    entries.push(RedisKv(k, b))
+    i = i + 2u64
+  }
+  Ok(RedisHScanPage(cursor, entries))
+}
+
+// Decode a Redis ZSCAN reply `[cursor, [member1, score1, ...]]` into `RedisZScanPage`.
+fun decodeZScanPage(v: &RespValue): Result<RedisZScanPage, RedisError> {
+  checkServerError(v)?
+  val outer = when (v) {
+    is RespValue.Array -> v.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "expected 2-element array for ZSCAN reply"))
+  }
+  if (outer.len() != 2u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "ZSCAN reply must have exactly 2 elements"))
+  }
+  val curVal = outer.get(0u64)
+  val cursor = parseScanCursor(curVal)?
+  val arrVal = outer.get(1u64)
+  val inner = when (arrVal) {
+    is RespValue.Array -> arrVal.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSCAN entries element is not an array"))
+  }
+  if (inner.len() % 2u64 != 0u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "ZSCAN returned odd number of member/score elements"))
+  }
+  var entries = Buf<RedisZEntry>()
+  var i = 0u64
+  while (i + 1u64 < inner.len()) decreases (inner.len() - i) {
+    val mVal = inner.get(i)
+    val sVal = inner.get(i + 1u64)
+    val m = mVal.asBytes() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSCAN member is not bytes"))
+    val sc = sVal.asF64() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSCAN score is not a float"))
+    entries.push(RedisZEntry(m, sc))
+    i = i + 2u64
+  }
+  Ok(RedisZScanPage(cursor, entries))
+}
+
+fun buildScanArgs(cmd: &Bytes, key: &String, cursor: U64, pattern: &String, count: U64): Buf<Bytes> {
+  var args = Buf<Bytes>()
+  args.push(bytesClone(cmd))
+  if (key.utf8.len > 0u64) {
+    args.push(strToBytes(key))
+  }
+  args.push(u64ToBytes(cursor))
+  if (pattern.utf8.len > 0u64) {
+    args.push(b"MATCH")
+    args.push(strToBytes(pattern))
+  }
+  if (count > 0u64) {
+    args.push(b"COUNT")
+    args.push(u64ToBytes(count))
+  }
+  args
+}
 
 // ---- Formatting helpers -------------------------------------------------------------------
 
@@ -384,6 +591,25 @@ fun redisConnectUrl(net: &mut Net, rng: &mut Rng, url: &String): Result<RedisCli
   redisConnectAt(net, rng, cfg, 0u64)
 }
 
+fun redisConfigFromUrl(url: &String): Result<RedisConfigBuilder, RedisError> {
+  val parsed = parseRedisUrl(url)
+  when (parsed) {
+    is Ok -> Ok(RedisConfigBuilder(parsed.value.clone()))
+    is Err -> Err(redisErr(RedisErrorKind.Config, parsed.error.share()))
+  }
+}
+
+fun RedisConfigBuilder.connect(&this, net: &mut Net, rng: &mut Rng): Result<RedisClient, RedisError> =
+  redisConnectAt(net, rng, this.cfg, 0u64)
+
+fun RedisConfigBuilder.connectAt(
+  &this,
+  net: &mut Net,
+  rng: &mut Rng,
+  nowSecs: U64
+): Result<RedisClient, RedisError> =
+  redisConnectAt(net, rng, this.cfg, nowSecs)
+
 // ---- Health, Identity & Pipelining --------------------------------------------------------
 
 fun RedisClient.ping(&mut this, net: &mut Net): Result<Bool, RedisError> {
@@ -402,6 +628,23 @@ fun RedisClient.clientId(&mut this, net: &mut Net): Result<I64, RedisError> {
   expectI64(r)
 }
 
+// Execute pre-encoded pipelined wire bytes containing `count` commands in a single round-trip.
+fun RedisClient.pipelineWire(
+  &mut this,
+  net: &mut Net,
+  wire: &Bytes,
+  count: U64
+): Result<Buf<RespValue>, RedisError> {
+  if (count == 0u64) { return Ok(Buf<RespValue>()) }
+  clientSendBytes(this, net, wire)?
+  var replies = Buf<RespValue>()
+  for (i in 0u64 until count) {
+    val frame = clientReadFrame(this, net)?
+    replies.push(frame)
+  }
+  Ok(replies)
+}
+
 // Execute a batch of commands in a single network write round-trip and return each reply in order.
 // Individual server errors are returned as `RespValue.SimpleError` entries so the pipeline stays aligned.
 fun RedisClient.pipeline(&mut this, net: &mut Net, commands: &Buf<Buf<Bytes>>): Result<Buf<RespValue>, RedisError> {
@@ -410,13 +653,7 @@ fun RedisClient.pipeline(&mut this, net: &mut Net, commands: &Buf<Buf<Bytes>>): 
   for (i in 0u64 until commands.len) {
     appendCommand(wire, commands[i])
   }
-  clientSendBytes(this, net, wire)?
-  var replies = Buf<RespValue>()
-  for (i in 0u64 until commands.len) {
-    val frame = clientReadFrame(this, net)?
-    replies.push(frame)
-  }
-  Ok(replies)
+  this.pipelineWire(net, wire, commands.len)
 }
 
 // ---- Strings & Keys -----------------------------------------------------------------------
@@ -463,6 +700,70 @@ fun RedisClient.setNx(&mut this, net: &mut Net, key: &String, value: &Bytes): Re
   args.push(strToBytes(key))
   args.push(bytesClone(value))
   args.push(b"NX")
+  val r = this.cmd(net, args)?
+  expectOkSimple(r)
+}
+
+// Execute `SET key value` with fluent `SetOpts` (`EX`, `PX`, `KEEPTTL`, `NX`, `XX`, `GET`).
+fun RedisClient.setWith(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  value: &Bytes,
+  opts: &SetOpts
+): Result<Bool, RedisError> {
+  val args = buildSetWithArgs(key, value, opts)
+  val r = this.cmd(net, args)?
+  expectOkSimple(r)
+}
+
+fun RedisClient.setStrWith(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  value: &String,
+  opts: &SetOpts
+): Result<Bool, RedisError> =
+  this.setWith(net, key, value.utf8, opts)
+
+// Fetch multiple string keys in one round-trip (`MGET k1 k2 ...`). Missing keys are `null`.
+fun RedisClient.mget(&mut this, net: &mut Net, keys: &Buf<String>): Result<Buf<String?>, RedisError> {
+  if (keys.len == 0u64) { return Ok(Buf<String?>()) }
+  var args = Buf<Bytes>()
+  args.push(b"MGET")
+  for (i in 0u64 until keys.len) {
+    args.push(strToBytes(keys[i]))
+  }
+  val r = this.cmd(net, args)?
+  val seq = when (r) {
+    is RespValue.Array -> r.items.clone()
+    is RespValue.Null -> return Ok(Buf<String?>())
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "expected array reply from MGET"))
+  }
+  var out = Buf<String?>()
+  for (i in 0u64 until seq.len()) {
+    val item = seq.get(i)
+    when (item) {
+      is RespValue.Null -> out.push(null)
+      else -> {
+        val s = item.asString() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "non-string element in MGET reply"))
+        out.push(s)
+      }
+    }
+  }
+  Ok(out)
+}
+
+// Set multiple key-value pairs atomically in one round-trip (`MSET k1 v1 k2 v2 ...`).
+fun RedisClient.mset(&mut this, net: &mut Net, pairs: &Buf<RedisKv>): Result<Bool, RedisError> {
+  if (pairs.len == 0u64) { return Ok(true) }
+  var args = Buf<Bytes>()
+  args.push(b"MSET")
+  for (i in 0u64 until pairs.len) {
+    val kv = pairs[i].share()
+    args.push(strToBytes(kv.field))
+    args.push(bytesClone(kv.value))
+  }
   val r = this.cmd(net, args)?
   expectOkSimple(r)
 }
@@ -974,6 +1275,117 @@ fun RedisClient.readPush(&mut this, net: &mut Net, timeoutMs: U64): Result<Redis
   val ch = cVal.asString() ?: ""
   val pl = pVal.asBytes() ?: Bytes()
   Ok(RedisPubSubMsg(kind, ch, pl))
+}
+
+// ---- Cursor Iteration (SCAN / HSCAN / ZSCAN / SSCAN) & Lua Scripting ----------------------
+
+// Cursor-based keyspace scan (`SCAN cursor [MATCH pattern] [COUNT count]`).
+// Pass `pattern = ""` to omit MATCH and `count = 0u64` to omit COUNT.
+fun RedisClient.scan(
+  &mut this,
+  net: &mut Net,
+  cursor: U64,
+  pattern: &String,
+  count: U64
+): Result<RedisScanPage, RedisError> {
+  val args = buildScanArgs(b"SCAN", "", cursor, pattern, count)
+  val r = this.cmd(net, args)?
+  decodeScanPage(r)
+}
+
+// Cursor-based hash field scan (`HSCAN key cursor [MATCH pattern] [COUNT count]`).
+fun RedisClient.hscan(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  cursor: U64,
+  pattern: &String,
+  count: U64
+): Result<RedisHScanPage, RedisError> {
+  val args = buildScanArgs(b"HSCAN", key, cursor, pattern, count)
+  val r = this.cmd(net, args)?
+  decodeHScanPage(r)
+}
+
+// Cursor-based sorted-set scan (`ZSCAN key cursor [MATCH pattern] [COUNT count]`).
+fun RedisClient.zscan(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  cursor: U64,
+  pattern: &String,
+  count: U64
+): Result<RedisZScanPage, RedisError> {
+  val args = buildScanArgs(b"ZSCAN", key, cursor, pattern, count)
+  val r = this.cmd(net, args)?
+  decodeZScanPage(r)
+}
+
+// Cursor-based set member scan (`SSCAN key cursor [MATCH pattern] [COUNT count]`).
+fun RedisClient.sscan(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  cursor: U64,
+  pattern: &String,
+  count: U64
+): Result<RedisScanPage, RedisError> {
+  val args = buildScanArgs(b"SSCAN", key, cursor, pattern, count)
+  val r = this.cmd(net, args)?
+  decodeScanPage(r)
+}
+
+// Execute a server-side Lua script (`EVAL script numkeys key... arg...`).
+fun RedisClient.eval(
+  &mut this,
+  net: &mut Net,
+  script: &String,
+  keys: &Buf<String>,
+  args: &Buf<Bytes>
+): Result<RespValue, RedisError> {
+  var cmdArgs = Buf<Bytes>()
+  cmdArgs.push(b"EVAL")
+  cmdArgs.push(strToBytes(script))
+  cmdArgs.push(u64ToBytes(keys.len))
+  for (i in 0u64 until keys.len) {
+    cmdArgs.push(strToBytes(keys[i]))
+  }
+  for (i in 0u64 until args.len) {
+    cmdArgs.push(bytesClone(args[i]))
+  }
+  this.cmd(net, cmdArgs)
+}
+
+// Execute a cached server-side Lua script by SHA1 digest (`EVALSHA sha1 numkeys key... arg...`).
+fun RedisClient.evalSha(
+  &mut this,
+  net: &mut Net,
+  sha1: &String,
+  keys: &Buf<String>,
+  args: &Buf<Bytes>
+): Result<RespValue, RedisError> {
+  var cmdArgs = Buf<Bytes>()
+  cmdArgs.push(b"EVALSHA")
+  cmdArgs.push(strToBytes(sha1))
+  cmdArgs.push(u64ToBytes(keys.len))
+  for (i in 0u64 until keys.len) {
+    cmdArgs.push(strToBytes(keys[i]))
+  }
+  for (i in 0u64 until args.len) {
+    cmdArgs.push(bytesClone(args[i]))
+  }
+  this.cmd(net, cmdArgs)
+}
+
+// Load a Lua script into the server's script cache (`SCRIPT LOAD script`), returning its SHA1 hex digest.
+fun RedisClient.scriptLoad(&mut this, net: &mut Net, script: &String): Result<String, RedisError> {
+  var cmdArgs = Buf<Bytes>()
+  cmdArgs.push(b"SCRIPT")
+  cmdArgs.push(b"LOAD")
+  cmdArgs.push(strToBytes(script))
+  val r = this.cmd(net, cmdArgs)?
+  val sha = r.asString() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "SCRIPT LOAD reply is not a string"))
+  Ok(sha)
 }
 
 // ---- Graceful Close -----------------------------------------------------------------------

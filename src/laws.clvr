@@ -300,3 +300,225 @@ law config_parse_rejects_bad_scheme_and_port(): {
   val s2 = when (badPort) { is Err -> true; is Ok -> false }
   s1 && s2
 }
+
+// ---- v0.2.0 Laws: RedisConfigBuilder, RedisPoolBuilder, SetOpts, RedisPipeline, SCAN ------
+
+law config_builder_fluent_chaining(): {
+  val cfg = redisConfig()
+    .host("redis.internal")
+    .port(6380u64)
+    .username("svc")
+    .password("s3cr3t")
+    .db(4u64)
+    .resp3(true)
+    .tls(true)
+    .clientName("api-node-1")
+    .connectTimeoutMs(3000u64)
+    .commandTimeoutMs(15000u64)
+    .caAnchor(b"DER_ANCHOR")
+    .build()
+
+  val pool = redisPoolBuilder(cfg.clone())
+    .maxSize(0u64)
+    .testOnAcquire(true)
+    .build()
+
+  cfg.host == "redis.internal" &&
+    cfg.port == 6380u64 &&
+    cfg.username == "svc" &&
+    cfg.password == "s3cr3t" &&
+    cfg.db == 4u64 &&
+    cfg.useResp3 &&
+    cfg.useTls &&
+    cfg.clientName == "api-node-1" &&
+    cfg.connectTimeoutMs == 3000u64 &&
+    cfg.commandTimeoutMs == 15000u64 &&
+    cfg.caAnchors.len == 1u64 &&
+    cfg.displaySafe() == "rediss://svc@redis.internal:6380/4" &&
+    pool.config.maxSize == 1u64 &&
+    pool.config.testOnAcquire &&
+    pool.totalCount() == 0u64
+}
+
+law set_opts_command_encoding(): {
+  val wExNx = encodeSetWith("k1", b"v1", setOpts().ex(60u64).nx())
+  val eExNx = b"*6\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n$2\r\nEX\r\n$2\r\n60\r\n$2\r\nNX\r\n"
+
+  val wPxXxGet = encodeSetWith("k2", b"v2", setOpts().px(500u64).xx().get())
+  val ePxXxGet = b"*7\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n$2\r\nPX\r\n$3\r\n500\r\n$2\r\nXX\r\n$3\r\nGET\r\n"
+
+  val wKeep = encodeSetWith("k3", b"v3", setOpts().keepTtl())
+  val eKeep = b"*4\r\n$3\r\nSET\r\n$2\r\nk3\r\n$2\r\nv3\r\n$7\r\nKEEPTTL\r\n"
+
+  val wPlain = encodeSetWith("k4", b"v4", setOpts())
+  val ePlain = b"*3\r\n$3\r\nSET\r\n$2\r\nk4\r\n$2\r\nv4\r\n"
+
+  wExNx == eExNx && wPxXxGet == ePxXxGet && wKeep == eKeep && wPlain == ePlain
+}
+
+law pipeline_fluent_builder_encoding(): {
+  var rawCmd = Buf<Bytes>()
+  rawCmd.push(b"ECHO")
+  rawCmd.push(b"hi")
+
+  val pipe = redisPipeline()
+    .ping()
+    .set("k", b"10")
+    .incr("k")
+    .incrBy("k", 5i64)
+    .get("k")
+    .raw(rawCmd)
+
+  val wire = pipe.toWire()
+  val expected = b"*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2\r\n10\r\n*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n*3\r\n$6\r\nINCRBY\r\n$1\r\nk\r\n$1\r\n5\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\n"
+
+  // Verify every command in a broader chain decodes cleanly as a RESP array
+  val full = redisPipeline()
+    .setEx("a", 30u64, b"v")
+    .setNx("b", b"w")
+    .del("a")
+    .exists("b")
+    .decr("c")
+    .expire("b", 10u64)
+    .ttl("b")
+    .hset("h", "f", b"x")
+    .hget("h", "f")
+    .hdel("h", "f")
+    .lpush("l", b"1")
+    .rpush("l", b"2")
+    .sadd("s", b"m")
+    .zadd("z", 1.5, b"u")
+    .zincrBy("z", 2.5, b"u")
+    .zrevRange("z", 0i64, 5i64)
+
+  val fullWire = full.toWire()
+  var pos = 0u64
+  var decodedCount = 0u64
+  var allArr = true
+  while (pos < fullWire.len) decreases (fullWire.len - pos) {
+    val d = tryDecodeResp(fullWire, pos)
+    when (d) {
+      is RespDecodeResult.Frame -> {
+        val nextP = d.nextPos
+        val fv = d.value.share()
+        val isArr = when (fv) { is RespValue.Array -> true; else -> false }
+        if (!isArr) { allArr = false; pos = fullWire.len } else {
+          decodedCount = decodedCount + 1u64
+          pos = nextP
+        }
+      }
+      else -> { allArr = false; pos = fullWire.len }
+    }
+  }
+
+  pipe.len() == 6u64 && !pipe.isEmpty() && wire == expected &&
+    full.len() == 16u64 && allArr && decodedCount == 16u64
+}
+
+law pipeline_result_typed_accessors(): {
+  var replies = Buf<RespValue>()
+  replies.push(RespValue.SimpleString("OK"))
+  replies.push(RespValue.Integer(42i64))
+  replies.push(RespValue.BulkString(b"hello"))
+  replies.push(RespValue.Null)
+  replies.push(RespValue.SimpleError("ERR boom"))
+
+  val pr = redisPipelineResult(replies)
+  val s0 = pr.getStr(0u64)
+  val i1 = pr.getInt(1u64)
+  val o2 = pr.getOptStr(2u64)
+  val o3 = pr.getOptStr(3u64)
+  val e4 = pr.getStr(4u64)
+  val oob = pr.getInt(99u64)
+
+  val ok0 = when (s0) { is Ok -> s0.value == "OK"; is Err -> false }
+  val ok1 = when (i1) { is Ok -> i1.value == 42i64; is Err -> false }
+  val ok2 = when (o2) { is Ok -> { val v = o2.value.share(); v != null && v == "hello" }; is Err -> false }
+  val ok3 = when (o3) { is Ok -> { val v = o3.value.share(); v == null }; is Err -> false }
+  val ok4 = when (e4) { is Err -> e4.error.kind == RedisErrorKind.Server; is Ok -> false }
+  val ok5 = when (oob) { is Err -> oob.error.kind == RedisErrorKind.Protocol; is Ok -> false }
+
+  pr.len() == 5u64 && ok0 && ok1 && ok2 && ok3 && ok4 && ok5
+}
+
+law scan_page_response_decoding(): {
+  val wirePage1 = b"*2\r\n$2\r\n42\r\n*2\r\n$5\r\nkey:1\r\n$5\r\nkey:2\r\n"
+  val wireDone = b"*2\r\n$1\r\n0\r\n*0\r\n"
+  val wireHScan = b"*2\r\n$1\r\n7\r\n*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n"
+  val wireZScan = b"*2\r\n$1\r\n0\r\n*4\r\n$5\r\nalice\r\n$5\r\n12.50\r\n$3\r\nbob\r\n$2\r\n99\r\n"
+  val wireBad = b"*2\r\n$3\r\nabc\r\n*0\r\n"
+
+  val d1 = tryDecodeResp(wirePage1, 0u64)
+  val ok1 = when (d1) {
+    is RespDecodeResult.Frame -> {
+      val p = decodeScanPage(d1.value)
+      when (p) {
+        is Ok -> p.value.cursor == 42u64 && !p.value.isDone() &&
+          p.value.items.len == 2u64 && p.value.items[0u64] == "key:1" && p.value.items[1u64] == "key:2"
+        is Err -> false
+      }
+    }
+    else -> false
+  }
+
+  val d2 = tryDecodeResp(wireDone, 0u64)
+  val ok2 = when (d2) {
+    is RespDecodeResult.Frame -> {
+      val p = decodeScanPage(d2.value)
+      when (p) {
+        is Ok -> p.value.isDone() && p.value.items.len == 0u64
+        is Err -> false
+      }
+    }
+    else -> false
+  }
+
+  val d3 = tryDecodeResp(wireHScan, 0u64)
+  val ok3 = when (d3) {
+    is RespDecodeResult.Frame -> {
+      val p = decodeHScanPage(d3.value)
+      when (p) {
+        is Ok -> {
+          if (p.value.cursor != 7u64 || p.value.entries.len != 2u64) { false } else {
+            val e0 = p.value.entries[0u64].share()
+            val e1 = p.value.entries[1u64].share()
+            e0.field == "f1" && e0.value == b"v1" &&
+              e1.field == "f2" && e1.value == b"v2"
+          }
+        }
+        is Err -> false
+      }
+    }
+    else -> false
+  }
+
+  val d4 = tryDecodeResp(wireZScan, 0u64)
+  val ok4 = when (d4) {
+    is RespDecodeResult.Frame -> {
+      val p = decodeZScanPage(d4.value)
+      when (p) {
+        is Ok -> {
+          if (!p.value.isDone() || p.value.entries.len != 2u64) { false } else {
+            val z0 = p.value.entries[0u64].share()
+            val z1 = p.value.entries[1u64].share()
+            z0.member == b"alice" && z0.score == 12.5 &&
+              z1.member == b"bob" && z1.score == 99.0
+          }
+        }
+        is Err -> false
+      }
+    }
+    else -> false
+  }
+
+  val d5 = tryDecodeResp(wireBad, 0u64)
+  val ok5 = when (d5) {
+    is RespDecodeResult.Frame -> {
+      val p = decodeScanPage(d5.value)
+      when (p) { is Err -> p.error.kind == RedisErrorKind.Protocol; is Ok -> false }
+    }
+    else -> false
+  }
+
+  ok1 && ok2 && ok3 && ok4 && ok5
+}

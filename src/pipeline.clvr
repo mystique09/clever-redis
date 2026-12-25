@@ -1,0 +1,359 @@
+package clever_redis
+
+import std.strings.{fromUtf8Lossy, stringBuilder}
+
+// Fluent chainable Redis pipeline builder & typed pipeline result accessors (v0.2.0).
+// Accumulates RESP command wire bytes directly so callers never hand-assemble `Buf<Buf<Bytes>>`.
+
+private fun pipeStrToBytes(s: &String): Bytes {
+  var out = Bytes.withCapacity(s.utf8.len)
+  out.append(s.utf8)
+  out
+}
+
+private fun pipeBytesClone(b: &Bytes): Bytes {
+  var out = Bytes.withCapacity(b.len)
+  out.append(b)
+  out
+}
+
+private fun pipeI64ToBytes(n: I64): Bytes {
+  var sb = stringBuilder()
+  sb.addI64(n)
+  sb.build().utf8
+}
+
+private fun pipeU64ToBytes(n: U64): Bytes {
+  var sb = stringBuilder()
+  sb.addU64(n)
+  sb.build().utf8
+}
+
+private fun pipeF64ToBytes(v: F64): Bytes {
+  var sb = stringBuilder()
+  sb.addF64(v)
+  sb.build().utf8
+}
+
+data RedisPipeline(
+  val wire: Bytes,
+  val count: U64
+)
+
+fun redisPipeline(): RedisPipeline = RedisPipeline(Bytes(), 0u64)
+
+fun RedisPipeline.clone(&this): RedisPipeline = RedisPipeline(this.wire.share(), this.count)
+fun RedisPipeline.len(&this): U64 = this.count
+fun RedisPipeline.isEmpty(&this): Bool = this.count == 0u64
+fun RedisPipeline.toWire(&this): Bytes = this.wire.share()
+
+// Append a raw command (bulk-string arguments) to the pipeline.
+fun RedisPipeline.raw(this, args: &Buf<Bytes>): RedisPipeline {
+  var w = this.wire.share()
+  appendCommand(w, args)
+  RedisPipeline(w, this.count + 1u64)
+}
+
+// Append a raw string-argument command to the pipeline.
+fun RedisPipeline.rawStr(this, args: &Buf<String>): RedisPipeline {
+  var rawArgs = Buf<Bytes>()
+  for (i in 0u64 until args.len) {
+    rawArgs.push(pipeStrToBytes(args[i]))
+  }
+  this.raw(rawArgs)
+}
+
+fun RedisPipeline.ping(this): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"PING")
+  this.raw(args)
+}
+
+fun RedisPipeline.get(this, key: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"GET")
+  args.push(pipeStrToBytes(key))
+  this.raw(args)
+}
+
+fun RedisPipeline.set(this, key: &String, value: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"SET")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeBytesClone(value))
+  this.raw(args)
+}
+
+fun RedisPipeline.setStr(this, key: &String, value: &String): RedisPipeline =
+  this.set(key, value.utf8)
+
+fun RedisPipeline.setWith(this, key: &String, value: &Bytes, opts: &SetOpts): RedisPipeline {
+  val args = buildSetWithArgs(key, value, opts)
+  this.raw(args)
+}
+
+fun RedisPipeline.setEx(this, key: &String, secs: U64, value: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"SETEX")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeU64ToBytes(secs))
+  args.push(pipeBytesClone(value))
+  this.raw(args)
+}
+
+fun RedisPipeline.setNx(this, key: &String, value: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"SET")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeBytesClone(value))
+  args.push(b"NX")
+  this.raw(args)
+}
+
+fun RedisPipeline.del(this, key: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"DEL")
+  args.push(pipeStrToBytes(key))
+  this.raw(args)
+}
+
+fun RedisPipeline.exists(this, key: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"EXISTS")
+  args.push(pipeStrToBytes(key))
+  this.raw(args)
+}
+
+fun RedisPipeline.incr(this, key: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"INCR")
+  args.push(pipeStrToBytes(key))
+  this.raw(args)
+}
+
+fun RedisPipeline.incrBy(this, key: &String, delta: I64): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"INCRBY")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeI64ToBytes(delta))
+  this.raw(args)
+}
+
+fun RedisPipeline.decr(this, key: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"DECR")
+  args.push(pipeStrToBytes(key))
+  this.raw(args)
+}
+
+fun RedisPipeline.expire(this, key: &String, secs: U64): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"EXPIRE")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeU64ToBytes(secs))
+  this.raw(args)
+}
+
+fun RedisPipeline.ttl(this, key: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"TTL")
+  args.push(pipeStrToBytes(key))
+  this.raw(args)
+}
+
+fun RedisPipeline.hset(this, key: &String, field: &String, value: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"HSET")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeStrToBytes(field))
+  args.push(pipeBytesClone(value))
+  this.raw(args)
+}
+
+fun RedisPipeline.hget(this, key: &String, field: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"HGET")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeStrToBytes(field))
+  this.raw(args)
+}
+
+fun RedisPipeline.hdel(this, key: &String, field: &String): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"HDEL")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeStrToBytes(field))
+  this.raw(args)
+}
+
+fun RedisPipeline.lpush(this, key: &String, value: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"LPUSH")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeBytesClone(value))
+  this.raw(args)
+}
+
+fun RedisPipeline.rpush(this, key: &String, value: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"RPUSH")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeBytesClone(value))
+  this.raw(args)
+}
+
+fun RedisPipeline.sadd(this, key: &String, member: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"SADD")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeBytesClone(member))
+  this.raw(args)
+}
+
+fun RedisPipeline.zadd(this, key: &String, score: F64, member: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"ZADD")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeF64ToBytes(score))
+  args.push(pipeBytesClone(member))
+  this.raw(args)
+}
+
+fun RedisPipeline.zincrBy(this, key: &String, delta: F64, member: &Bytes): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"ZINCRBY")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeF64ToBytes(delta))
+  args.push(pipeBytesClone(member))
+  this.raw(args)
+}
+
+fun RedisPipeline.zrevRange(this, key: &String, start: I64, stop: I64): RedisPipeline {
+  var args = Buf<Bytes>()
+  args.push(b"ZREVRANGE")
+  args.push(pipeStrToBytes(key))
+  args.push(pipeI64ToBytes(start))
+  args.push(pipeI64ToBytes(stop))
+  this.raw(args)
+}
+
+// Execute the pipeline in a single network write round-trip, returning raw `RespValue` replies.
+fun RedisPipeline.exec(
+  &this,
+  client: &mut RedisClient,
+  net: &mut Net
+): Result<Buf<RespValue>, RedisError> =
+  client.pipelineWire(net, this.wire, this.count)
+
+// ---- Typed Pipeline Results ---------------------------------------------------------------
+
+data RedisPipelineResult(
+  val replies: Buf<RespValue>
+)
+
+fun redisPipelineResult(replies: Buf<RespValue>): RedisPipelineResult =
+  RedisPipelineResult(replies)
+
+fun RedisPipeline.execTyped(
+  &this,
+  client: &mut RedisClient,
+  net: &mut Net
+): Result<RedisPipelineResult, RedisError> {
+  val replies = this.exec(client, net)?
+  Ok(RedisPipelineResult(replies))
+}
+
+fun RedisPipelineResult.len(&this): U64 = this.replies.len
+
+fun RedisPipelineResult.rawAt(&this, idx: U64): Result<RespValue, RedisError> {
+  if (idx >= this.replies.len) {
+    return Err(redisErr(RedisErrorKind.Protocol, "pipeline reply index $idx out of bounds (len=${this.replies.len})"))
+  }
+  Ok(this.replies[idx].share())
+}
+
+private fun pipeCheckReply(r: &RespValue): Result<Bool, RedisError> {
+  val err = r.asError()
+  if (err != null) {
+    return Err(redisErr(RedisErrorKind.Server, err))
+  }
+  Ok(true)
+}
+
+fun RedisPipelineResult.getStr(&this, idx: U64): Result<String, RedisError> {
+  val v = this.rawAt(idx)?
+  pipeCheckReply(v)?
+  val s = v.asString()
+  if (s == null) {
+    return Err(redisErr(RedisErrorKind.TypeMismatch, "pipeline reply[$idx] is not a string"))
+  }
+  Ok(s)
+}
+
+fun RedisPipelineResult.getOptStr(&this, idx: U64): Result<String?, RedisError> {
+  val v = this.rawAt(idx)?
+  pipeCheckReply(v)?
+  when (v) {
+    is RespValue.Null -> Ok(null)
+    is RespValue.BulkString -> Ok(fromUtf8Lossy(v.payload))
+    is RespValue.SimpleString -> Ok(v.text.share())
+    else -> Err(redisErr(RedisErrorKind.TypeMismatch, "pipeline reply[$idx] is not a string or null"))
+  }
+}
+
+fun RedisPipelineResult.getInt(&this, idx: U64): Result<I64, RedisError> {
+  val v = this.rawAt(idx)?
+  pipeCheckReply(v)?
+  val n = v.asI64()
+  if (n == null) {
+    return Err(redisErr(RedisErrorKind.TypeMismatch, "pipeline reply[$idx] is not an integer"))
+  }
+  Ok(n)
+}
+
+fun RedisPipelineResult.getFloat(&this, idx: U64): Result<F64, RedisError> {
+  val v = this.rawAt(idx)?
+  pipeCheckReply(v)?
+  val f = v.asF64()
+  if (f == null) {
+    return Err(redisErr(RedisErrorKind.TypeMismatch, "pipeline reply[$idx] is not a float"))
+  }
+  Ok(f)
+}
+
+fun RedisPipelineResult.getBool(&this, idx: U64): Result<Bool, RedisError> {
+  val v = this.rawAt(idx)?
+  pipeCheckReply(v)?
+  val b = v.asBool()
+  if (b != null) { return Ok(b) }
+  when (v) {
+    is RespValue.SimpleString -> Ok(v.text == "OK" || v.text == "PONG")
+    is RespValue.Null -> Ok(false)
+    else -> Err(redisErr(RedisErrorKind.TypeMismatch, "pipeline reply[$idx] is not a boolean/OK reply"))
+  }
+}
+
+fun RedisPipelineResult.getBytes(&this, idx: U64): Result<Bytes, RedisError> {
+  val v = this.rawAt(idx)?
+  pipeCheckReply(v)?
+  val b = v.asBytes()
+  if (b == null) {
+    return Err(redisErr(RedisErrorKind.TypeMismatch, "pipeline reply[$idx] is not bytes"))
+  }
+  Ok(b)
+}
+
+fun RedisPipelineResult.getOptBytes(&this, idx: U64): Result<Bytes?, RedisError> {
+  val v = this.rawAt(idx)?
+  pipeCheckReply(v)?
+  when (v) {
+    is RespValue.Null -> Ok(null)
+    else -> {
+      val b = v.asBytes()
+      if (b == null) {
+        return Err(redisErr(RedisErrorKind.TypeMismatch, "pipeline reply[$idx] is not bytes or null"))
+      }
+      Ok(b)
+    }
+  }
+}

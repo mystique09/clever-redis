@@ -1,0 +1,689 @@
+package clever_redis
+
+import std.strings.{fromUtf8Lossy, stringBuilder}
+import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// M:N `suspend` async Redis transport, client commands, and pipelines (v0.2.0).
+// Built purely on CleverLang's `Net.connectAsync`, `Net.recvAsync`, `Net.sendAllAsync`,
+// and sans-I/O `tls13` (0 unsafe, 0 extern).
+
+private const ASYNC_TLS_ERR: U64 = 18446744073709551360u64
+private const ASYNC_TLS_IN_BUF: U64 = 65536u64
+private const ASYNC_TLS_OUT_BUF: U64 = 20480u64
+private const ASYNC_RX_CHUNK: U64 = 16384u64
+private const ASYNC_RX_COMPACT_THRESHOLD: U64 = 32768u64
+
+private fun asyncStrToBytes(s: &String): Bytes {
+  var out = Bytes.withCapacity(s.utf8.len)
+  out.append(s.utf8)
+  out
+}
+
+private fun asyncBytesClone(b: &Bytes): Bytes {
+  var out = Bytes.withCapacity(b.len)
+  out.append(b)
+  out
+}
+
+private fun asyncI64ToBytes(n: I64): Bytes {
+  var sb = stringBuilder()
+  sb.addI64(n)
+  sb.build().utf8
+}
+
+private fun asyncU64ToBytes(n: U64): Bytes {
+  var sb = stringBuilder()
+  sb.addU64(n)
+  sb.build().utf8
+}
+
+// ---- Async Transport (plain TCP + TLS 1.3) ------------------------------------------------
+
+private suspend fun asyncSendAllRaw(net: &mut Net, c: U64, src: &Bytes): Bool {
+  val sent = net.sendAllAsync(c, src)
+  sent == src.len
+}
+
+private suspend fun asyncTlsDrain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= ASYNC_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!asyncSendAllRaw(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+private suspend fun asyncTlsHandshakeOnSocket(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64
+): Result<RedisStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(ASYNC_TLS_OUT_BUF)
+  var inb = Bytes.zeros(ASYNC_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!asyncTlsDrain(net, c, st, wk, out)) {
+    return Err("TLS 1.3 connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= ASYNC_TLS_ERR) { return Err("TLS 1.3 engine error during handshake") }
+    if ((s & 8u64) != 0u64) {
+      asyncTlsDrain(net, c, st, wk, out)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(RedisStream(c, true, st, wk, ks, inb, pos, len, out, Bytes(), 0u64, ""))
+    }
+    if (pos >= len) {
+      val n = net.recvAsync(c, inb)
+      if (n == 0u64 || n == fsFail) {
+        return Err("TLS 1.3 handshake closed")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= ASYNC_TLS_ERR || used > len - pos) { return Err("TLS 1.3 feed error during handshake") }
+    pos = pos + used
+    if (!asyncTlsDrain(net, c, st, wk, out)) { return Err("TLS 1.3 send failed during handshake") }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  Err("TLS 1.3 handshake did not complete")
+}
+
+// Open a Redis TCP stream asynchronously, upgrading to TLS 1.3 when `cfg.useTls` is true.
+suspend fun redisStreamOpenAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &RedisConfig,
+  nowSecs: U64
+): Result<RedisStream, String> {
+  val c = net.connectAsync(cfg.host.utf8, cfg.port)
+  if (c == 0u64) {
+    return Err("cannot connect to Redis at ${cfg.host}:${cfg.port}")
+  }
+  net.setNoDelay(c, 1u64)
+
+  if (!cfg.useTls) {
+    return Ok(RedisStream(c, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, ""))
+  }
+
+  if (cfg.caAnchors.len == 0u64) {
+    net.close(c)
+    return Err("rediss:// TLS 1.3 enabled but no CA trust anchors (caAnchors) were configured")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until cfg.caAnchors.len) {
+    val sock = if (i == 0u64) {
+      c
+    } else {
+      val c2 = net.connectAsync(cfg.host.utf8, cfg.port)
+      if (c2 == 0u64) { return Err("cannot reconnect to ${cfg.host}:${cfg.port} for next CA anchor") }
+      net.setNoDelay(c2, 1u64)
+      c2
+    }
+    val anchor = cfg.caAnchors[i].share()
+    val hs = asyncTlsHandshakeOnSocket(net, rng, sock, cfg.host.utf8, anchor, nowSecs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(sock)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+// Write all bytes asynchronously over plain TCP or TLS 1.3.
+suspend fun RedisStream.writeAllAsync(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("stream is closed: ${this.err}") }
+  if (!this.isTls) {
+    val ok = asyncSendAllRaw(net, this.h, payload)
+    if (!ok) {
+      this = this.copy(err = "async write failed on TCP socket")
+      return Err("async write failed on TCP socket")
+    }
+    return Ok(true)
+  }
+
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.tlsOut.share()
+  var inb = this.tlsIn.share()
+  var rx = this.rxBuf.share()
+  this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var ks = this.ks
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= ASYNC_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!asyncTlsDrain(net, this.h, st, wk, out)) { why = "TLS 1.3 async socket send failed"; break }
+  }
+  this = RedisStream(this.h, true, st, wk, ks, inb, this.tlsInPos, this.tlsInLen, out, rx, this.rxPos, why.share())
+  if (why.utf8.len > 0u64) { return Err(why) }
+  Ok(true)
+}
+
+private suspend fun asyncStreamRecvChunk(s0: &mut RedisStream, net: &mut Net, buf: &mut Bytes): Result<U64, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = net.recvAsync(s0.h, buf)
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "async socket recv failed")
+      return Err("async socket recv failed")
+    }
+    if (n == 0u64) {
+      s0 = s0.copy(err = "connection closed by peer")
+      return Err("connection closed by peer")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= ASYNC_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= ASYNC_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
+    if (pos >= len) {
+      val n = net.recvAsync(h, inb)
+      if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
+      if (n == fsFail) { why = "TLS 1.3 async socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= ASYNC_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!asyncTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = RedisStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  Ok(res)
+}
+
+// Read and decode the next complete RESP2/RESP3 frame asynchronously.
+suspend fun RedisStream.readRespAsync(&mut this, net: &mut Net): Result<RespValue, String> {
+  var tmp = Bytes.zeros(ASYNC_RX_CHUNK)
+  for (step in 0u64 until 1048576u64) {
+    val dec = tryDecodeResp(this.rxBuf, this.rxPos)
+    when (dec) {
+      is RespDecodeResult.Frame -> {
+        val nextPos = dec.nextPos
+        if (nextPos >= this.rxBuf.len) {
+          this = this.copy(rxBuf = Bytes(), rxPos = 0u64)
+        } else if (nextPos >= ASYNC_RX_COMPACT_THRESHOLD) {
+          val rem = this.rxBuf.sub(nextPos, this.rxBuf.len - nextPos).toBuf()
+          this = this.copy(rxBuf = rem, rxPos = 0u64)
+        } else {
+          this = this.copy(rxPos = nextPos)
+        }
+        return Ok(dec.value.share())
+      }
+      is RespDecodeResult.ProtocolError -> {
+        this = this.copy(err = dec.reason.share())
+        return Err(dec.reason.share())
+      }
+      is RespDecodeResult.Incomplete -> {
+        val n = asyncStreamRecvChunk(this, net, tmp)?
+        var rx = this.rxBuf.share()
+        var pos = this.rxPos
+        this = this.copy(rxBuf = Bytes())
+        if (pos > 0u64 && pos >= rx.len) {
+          rx = Bytes()
+          pos = 0u64
+        }
+        rx.append(tmp.sub(0u64, n))
+        this = this.copy(rxBuf = rx, rxPos = pos)
+      }
+    }
+  }
+  Err("exceeded maximum RESP frame read iterations")
+}
+
+// Gracefully close the async transport (TLS close_notify + TCP close).
+suspend fun RedisStream.closeAsync(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  if (this.isTls && this.err.utf8.len == 0u64) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.tlsOut.share()
+    this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes())
+    var ks = this.ks
+    if (tls13_close(st, wk, ks) == 0u64) {
+      asyncTlsDrain(net, this.h, st, wk, out)
+    }
+  }
+  net.close(this.h)
+  this = redisStreamClosed()
+}
+
+// ---- Async Client Helpers -----------------------------------------------------------------
+
+private fun asyncClientWithStream(
+  c: &RedisClient,
+  stream: RedisStream,
+  proto: U64,
+  inPubSub: Bool,
+  closed: Bool
+): RedisClient =
+  RedisClient(stream, c.config.clone(), proto, inPubSub, closed)
+
+private suspend fun asyncClientSendBytes(c: &mut RedisClient, net: &mut Net, wire: &Bytes): Result<Bool, RedisError> {
+  if (!c.isOpen()) { return Err(redisErr(RedisErrorKind.Closed, "Redis client is closed")) }
+  var st = c.stream.share()
+  c = asyncClientWithStream(c, redisStreamClosed(), c.protocolVersion, c.inPubSub, c.closed)
+  val r = st.writeAllAsync(net, wire)
+  c = asyncClientWithStream(c, st, c.protocolVersion, c.inPubSub, c.closed)
+  when (r) {
+    is Ok -> Ok(true)
+    is Err -> Err(redisErr(RedisErrorKind.Io, r.error.share()))
+  }
+}
+
+private suspend fun asyncClientReadFrame(c: &mut RedisClient, net: &mut Net): Result<RespValue, RedisError> {
+  if (!c.isOpen()) { return Err(redisErr(RedisErrorKind.Closed, "Redis client is closed")) }
+  var st = c.stream.share()
+  c = asyncClientWithStream(c, redisStreamClosed(), c.protocolVersion, c.inPubSub, c.closed)
+  val r = st.readRespAsync(net)
+  c = asyncClientWithStream(c, st, c.protocolVersion, c.inPubSub, c.closed)
+  when (r) {
+    is Ok -> Ok(r.value.share())
+    is Err -> Err(redisErr(RedisErrorKind.Io, r.error.share()))
+  }
+}
+
+private fun asyncCheckServerError(v: &RespValue): Result<Bool, RedisError> {
+  val err = v.asError()
+  if (err != null) {
+    return Err(redisErr(RedisErrorKind.Server, err))
+  }
+  Ok(true)
+}
+
+private fun asyncExpectOk(v: &RespValue): Result<Bool, RedisError> {
+  asyncCheckServerError(v)?
+  when (v) {
+    is RespValue.SimpleString -> Ok(v.text == "OK")
+    is RespValue.Null -> Ok(false)
+    else -> Err(redisErr(RedisErrorKind.TypeMismatch, "expected SimpleString OK or Null"))
+  }
+}
+
+private fun asyncExpectI64(v: &RespValue): Result<I64, RedisError> {
+  asyncCheckServerError(v)?
+  val n = v.asI64()
+  if (n == null) { return Err(redisErr(RedisErrorKind.TypeMismatch, "expected Redis integer reply")) }
+  Ok(n)
+}
+
+private fun asyncExpectOptBytes(v: &RespValue): Result<Bytes?, RedisError> {
+  asyncCheckServerError(v)?
+  when (v) {
+    is RespValue.Null -> Ok(null)
+    is RespValue.BulkString -> Ok(v.payload.share())
+    is RespValue.SimpleString -> Ok(asyncStrToBytes(v.text))
+    else -> Err(redisErr(RedisErrorKind.TypeMismatch, "expected Redis bulk string or null"))
+  }
+}
+
+// ---- Async Connection & Handshake ---------------------------------------------------------
+
+suspend fun RedisClient.cmdRawAsync(&mut this, net: &mut Net, args: &Buf<Bytes>): Result<RespValue, RedisError> {
+  val wire = encodeCommand(args)
+  asyncClientSendBytes(this, net, wire)?
+  asyncClientReadFrame(this, net)
+}
+
+suspend fun RedisClient.cmdAsync(&mut this, net: &mut Net, args: &Buf<Bytes>): Result<RespValue, RedisError> {
+  val resp = this.cmdRawAsync(net, args)?
+  asyncCheckServerError(resp)?
+  Ok(resp)
+}
+
+suspend fun RedisClient.cmdStrAsync(&mut this, net: &mut Net, args: &Buf<String>): Result<RespValue, RedisError> {
+  var raw = Buf<Bytes>()
+  for (i in 0u64 until args.len) {
+    raw.push(asyncStrToBytes(args[i]))
+  }
+  this.cmdAsync(net, raw)
+}
+
+suspend fun RedisClient.authAsync(&mut this, net: &mut Net, username: &String, password: &String): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"AUTH")
+  if (username.utf8.len > 0u64) {
+    args.push(asyncStrToBytes(username))
+  }
+  args.push(asyncStrToBytes(password))
+  val r = this.cmdRawAsync(net, args)?
+  val err = r.asError()
+  if (err != null) {
+    return Err(redisErr(RedisErrorKind.Auth, err))
+  }
+  Ok(true)
+}
+
+suspend fun RedisClient.helloAsync(
+  &mut this,
+  net: &mut Net,
+  protoVer: U64,
+  username: &String,
+  password: &String,
+  clientName: &String
+): Result<RespValue, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"HELLO")
+  args.push(asyncU64ToBytes(protoVer))
+  if (password.utf8.len > 0u64) {
+    args.push(b"AUTH")
+    val user = if (username.utf8.len > 0u64) { username.share() } else { "default" }
+    args.push(asyncStrToBytes(user))
+    args.push(asyncStrToBytes(password))
+  }
+  if (clientName.utf8.len > 0u64) {
+    args.push(b"SETNAME")
+    args.push(asyncStrToBytes(clientName))
+  }
+  val resp = this.cmdRawAsync(net, args)?
+  val err = resp.asError()
+  if (err != null) {
+    val kind = if (password.utf8.len > 0u64) { RedisErrorKind.Auth } else { RedisErrorKind.Server }
+    return Err(redisErr(kind, err))
+  }
+  val st = this.stream.share()
+  this = asyncClientWithStream(this, st, protoVer, this.inPubSub, this.closed)
+  Ok(resp)
+}
+
+suspend fun RedisClient.selectDbAsync(&mut this, net: &mut Net, db: U64): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SELECT")
+  args.push(asyncU64ToBytes(db))
+  val r = this.cmdAsync(net, args)?
+  asyncExpectOk(r)
+}
+
+suspend fun redisConnectAtAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &RedisConfig,
+  nowSecs: U64
+): Result<RedisClient, RedisError> {
+  val opened = redisStreamOpenAsync(net, rng, cfg, nowSecs)
+  val stream = when (opened) {
+    is Ok -> opened.value.share()
+    is Err -> {
+      val kind = if (cfg.useTls) { RedisErrorKind.Tls } else { RedisErrorKind.Io }
+      return Err(redisErr(kind, opened.error.share()))
+    }
+  }
+
+  var client = RedisClient(stream, cfg.clone(), 2u64, false, false)
+
+  if (cfg.useResp3) {
+    val hr = client.helloAsync(net, 3u64, cfg.username, cfg.password, cfg.clientName)
+    when (hr) {
+      is Ok -> {}
+      is Err -> {
+        client.closeAsync(net)
+        return Err(hr.error.share())
+      }
+    }
+  } else {
+    if (cfg.password.utf8.len > 0u64) {
+      val ar = client.authAsync(net, cfg.username, cfg.password)
+      when (ar) {
+        is Ok -> {}
+        is Err -> {
+          client.closeAsync(net)
+          return Err(ar.error.share())
+        }
+      }
+    }
+    if (cfg.clientName.utf8.len > 0u64) {
+      var snArgs = Buf<Bytes>()
+      snArgs.push(b"CLIENT")
+      snArgs.push(b"SETNAME")
+      snArgs.push(asyncStrToBytes(cfg.clientName))
+      val sn = client.cmdRawAsync(net, snArgs)
+      when (sn) {
+        is Ok -> {}
+        is Err -> {
+          client.closeAsync(net)
+          return Err(sn.error.share())
+        }
+      }
+    }
+  }
+
+  if (cfg.db > 0u64) {
+    val sr = client.selectDbAsync(net, cfg.db)
+    when (sr) {
+      is Ok -> {}
+      is Err -> {
+        client.closeAsync(net)
+        return Err(sr.error.share())
+      }
+    }
+  }
+
+  Ok(client)
+}
+
+suspend fun redisConnectAsync(net: &mut Net, rng: &mut Rng, cfg: &RedisConfig): Result<RedisClient, RedisError> =
+  redisConnectAtAsync(net, rng, cfg, 0u64)
+
+suspend fun redisConnectUrlAsync(net: &mut Net, rng: &mut Rng, url: &String): Result<RedisClient, RedisError> {
+  val parsed = parseRedisUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return Err(redisErr(RedisErrorKind.Config, parsed.error.share()))
+  }
+  redisConnectAtAsync(net, rng, cfg, 0u64)
+}
+
+suspend fun RedisConfigBuilder.connectAsync(
+  &this,
+  net: &mut Net,
+  rng: &mut Rng
+): Result<RedisClient, RedisError> =
+  redisConnectAtAsync(net, rng, this.cfg, 0u64)
+
+// ---- Async Commands & Pipelining ----------------------------------------------------------
+
+suspend fun RedisClient.pingAsync(&mut this, net: &mut Net): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"PING")
+  val r = this.cmdAsync(net, args)?
+  val s = r.asString()
+  Ok(s != null && s == "PONG")
+}
+
+suspend fun RedisClient.getAsync(&mut this, net: &mut Net, key: &String): Result<Bytes?, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"GET")
+  args.push(asyncStrToBytes(key))
+  val r = this.cmdAsync(net, args)?
+  asyncExpectOptBytes(r)
+}
+
+suspend fun RedisClient.getStrAsync(&mut this, net: &mut Net, key: &String): Result<String?, RedisError> {
+  val b = this.getAsync(net, key)?
+  if (b == null) { return Ok(null) }
+  Ok(fromUtf8Lossy(b))
+}
+
+suspend fun RedisClient.setAsync(&mut this, net: &mut Net, key: &String, value: &Bytes): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SET")
+  args.push(asyncStrToBytes(key))
+  args.push(asyncBytesClone(value))
+  val r = this.cmdAsync(net, args)?
+  asyncExpectOk(r)
+}
+
+suspend fun RedisClient.setStrAsync(&mut this, net: &mut Net, key: &String, value: &String): Result<Bool, RedisError> =
+  this.setAsync(net, key, value.utf8)
+
+suspend fun RedisClient.setExAsync(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  ttlSecs: U64,
+  value: &Bytes
+): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SETEX")
+  args.push(asyncStrToBytes(key))
+  args.push(asyncU64ToBytes(ttlSecs))
+  args.push(asyncBytesClone(value))
+  val r = this.cmdAsync(net, args)?
+  asyncExpectOk(r)
+}
+
+suspend fun RedisClient.setWithAsync(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  value: &Bytes,
+  opts: &SetOpts
+): Result<Bool, RedisError> {
+  val args = buildSetWithArgs(key, value, opts)
+  val r = this.cmdAsync(net, args)?
+  asyncExpectOk(r)
+}
+
+suspend fun RedisClient.delAsync(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"DEL")
+  args.push(asyncStrToBytes(key))
+  val r = this.cmdAsync(net, args)?
+  asyncExpectI64(r)
+}
+
+suspend fun RedisClient.incrAsync(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"INCR")
+  args.push(asyncStrToBytes(key))
+  val r = this.cmdAsync(net, args)?
+  asyncExpectI64(r)
+}
+
+suspend fun RedisClient.incrByAsync(&mut this, net: &mut Net, key: &String, delta: I64): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"INCRBY")
+  args.push(asyncStrToBytes(key))
+  args.push(asyncI64ToBytes(delta))
+  val r = this.cmdAsync(net, args)?
+  asyncExpectI64(r)
+}
+
+suspend fun RedisClient.pipelineWireAsync(
+  &mut this,
+  net: &mut Net,
+  wire: &Bytes,
+  count: U64
+): Result<Buf<RespValue>, RedisError> {
+  if (count == 0u64) { return Ok(Buf<RespValue>()) }
+  asyncClientSendBytes(this, net, wire)?
+  var replies = Buf<RespValue>()
+  for (i in 0u64 until count) {
+    val frame = asyncClientReadFrame(this, net)?
+    replies.push(frame)
+  }
+  Ok(replies)
+}
+
+suspend fun RedisClient.pipelineAsync(
+  &mut this,
+  net: &mut Net,
+  commands: &Buf<Buf<Bytes>>
+): Result<Buf<RespValue>, RedisError> {
+  if (commands.len == 0u64) { return Ok(Buf<RespValue>()) }
+  var wire = Bytes.withCapacity(commands.len * 32u64)
+  for (i in 0u64 until commands.len) {
+    appendCommand(wire, commands[i])
+  }
+  this.pipelineWireAsync(net, wire, commands.len)
+}
+
+suspend fun RedisPipeline.execAsync(
+  &this,
+  client: &mut RedisClient,
+  net: &mut Net
+): Result<Buf<RespValue>, RedisError> =
+  client.pipelineWireAsync(net, this.wire, this.count)
+
+suspend fun RedisPipeline.execTypedAsync(
+  &this,
+  client: &mut RedisClient,
+  net: &mut Net
+): Result<RedisPipelineResult, RedisError> {
+  val replies = this.execAsync(client, net)?
+  Ok(RedisPipelineResult(replies))
+}
+
+suspend fun RedisClient.closeAsync(&mut this, net: &mut Net) {
+  if (this.closed) { return }
+  var st = this.stream.share()
+  val wasOpen = st.isOpen()
+  val pubsub = this.inPubSub
+  this = asyncClientWithStream(this, redisStreamClosed(), this.protocolVersion, false, true)
+  if (wasOpen && !pubsub) {
+    var args = Buf<Bytes>()
+    args.push(b"QUIT")
+    val wire = encodeCommand(args)
+    val wr = st.writeAllAsync(net, wire)
+    when (wr) {
+      is Ok -> {}
+      is Err -> {}
+    }
+  }
+  st.closeAsync(net)
+}

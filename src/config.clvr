@@ -47,7 +47,7 @@ fun RedisConfig.clone(&this): RedisConfig =
     this.commandTimeoutMs
   )
 
-// Builder-style helpers on RedisConfig.
+// Builder-style helpers on RedisConfig (v0.1.0 API, preserved for backwards compatibility).
 fun RedisConfig.withHost(this, host: String): RedisConfig = this.copy(host = host)
 fun RedisConfig.withPort(this, port: U64): RedisConfig = this.copy(port = port)
 fun RedisConfig.withUsername(this, username: String): RedisConfig = this.copy(username = username)
@@ -59,6 +59,59 @@ fun RedisConfig.withClientName(this, name: String): RedisConfig = this.copy(clie
 fun RedisConfig.withCaAnchors(this, anchors: Buf<Bytes>): RedisConfig = this.copy(caAnchors = anchors)
 fun RedisConfig.withConnectTimeoutMs(this, ms: U64): RedisConfig = this.copy(connectTimeoutMs = ms)
 fun RedisConfig.withCommandTimeoutMs(this, ms: U64): RedisConfig = this.copy(commandTimeoutMs = ms)
+
+// ---- Fluent RedisConfigBuilder (v0.2.0) ---------------------------------------------------
+
+data RedisConfigBuilder(
+  val cfg: RedisConfig
+)
+
+fun redisConfig(): RedisConfigBuilder = RedisConfigBuilder(defaultRedisConfig())
+
+fun redisConfigFrom(cfg: RedisConfig): RedisConfigBuilder = RedisConfigBuilder(cfg)
+
+fun RedisConfigBuilder.clone(&this): RedisConfigBuilder = RedisConfigBuilder(this.cfg.clone())
+
+fun RedisConfigBuilder.host(this, host: String): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(host = host))
+
+fun RedisConfigBuilder.port(this, port: U64): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(port = port))
+
+fun RedisConfigBuilder.username(this, username: String): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(username = username))
+
+fun RedisConfigBuilder.password(this, password: String): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(password = password))
+
+fun RedisConfigBuilder.db(this, db: U64): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(db = db))
+
+fun RedisConfigBuilder.tls(this, enabled: Bool): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(useTls = enabled))
+
+fun RedisConfigBuilder.resp3(this, enabled: Bool): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(useResp3 = enabled))
+
+fun RedisConfigBuilder.clientName(this, name: String): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(clientName = name))
+
+fun RedisConfigBuilder.caAnchors(this, anchors: Buf<Bytes>): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(caAnchors = anchors))
+
+fun RedisConfigBuilder.caAnchor(this, anchor: Bytes): RedisConfigBuilder {
+  var list = this.cfg.caAnchors.share()
+  list.push(anchor)
+  RedisConfigBuilder(this.cfg.clone().copy(caAnchors = list))
+}
+
+fun RedisConfigBuilder.connectTimeoutMs(this, ms: U64): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(connectTimeoutMs = ms))
+
+fun RedisConfigBuilder.commandTimeoutMs(this, ms: U64): RedisConfigBuilder =
+  RedisConfigBuilder(this.cfg.clone().copy(commandTimeoutMs = ms))
+
+fun RedisConfigBuilder.build(&this): RedisConfig = this.cfg.clone()
 
 private fun redisHexVal(c: U8): U8 {
   if (c >= 48u8 && c <= 57u8) { return c - 48u8 }

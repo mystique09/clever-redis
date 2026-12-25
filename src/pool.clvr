@@ -21,6 +21,36 @@ fun RedisPoolConfig.withMaxSize(this, maxSize: U64): RedisPoolConfig =
 fun RedisPoolConfig.withTestOnAcquire(this, test: Bool): RedisPoolConfig =
   RedisPoolConfig(this.redisConfig.clone(), this.maxSize, test)
 
+// ---- Fluent RedisPoolBuilder (v0.2.0) -----------------------------------------------------
+
+data RedisPoolBuilder(
+  val cfg: RedisPoolConfig
+)
+
+fun redisPoolBuilder(cfg: RedisConfig): RedisPoolBuilder =
+  RedisPoolBuilder(defaultRedisPoolConfig(cfg))
+
+fun redisPoolBuilderFromUrl(url: &String): Result<RedisPoolBuilder, RedisError> {
+  val parsed = parseRedisUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return Err(redisErr(RedisErrorKind.Config, parsed.error.share()))
+  }
+  Ok(redisPoolBuilder(cfg))
+}
+
+fun RedisConfigBuilder.poolBuilder(&this): RedisPoolBuilder =
+  redisPoolBuilder(this.cfg.clone())
+
+fun RedisPoolBuilder.maxSize(this, maxSize: U64): RedisPoolBuilder =
+  RedisPoolBuilder(this.cfg.clone().withMaxSize(maxSize))
+
+fun RedisPoolBuilder.testOnAcquire(this, enabled: Bool): RedisPoolBuilder =
+  RedisPoolBuilder(this.cfg.clone().withTestOnAcquire(enabled))
+
+fun RedisPoolBuilder.build(&this): RedisPool =
+  redisPoolNew(this.cfg.clone())
+
 data RedisPool(
   val config: RedisPoolConfig,
   val idle: Buf<RedisClient>,

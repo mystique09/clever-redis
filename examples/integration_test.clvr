@@ -2,7 +2,7 @@ import clever_redis.*
 
 // End-to-end integration test suite for clever-redis against a live Redis server.
 // Expected server:
-//   redis-server --port 56379 --requirepass clever_secret --save ""
+//   redis-server --port 56380 --requirepass clever_secret --save ""
 
 private fun fail(out: &mut Out, msg: &String): U64 {
   out.write(b"FAIL: ")
@@ -34,7 +34,7 @@ private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String):
   pass(out, "Connect + AUTH + PING == PONG")
 
   // Verify bad password is rejected
-  val badConn = redisConnectUrl(net, rng, "redis://:wrong_password@127.0.0.1:56379/0")
+  val badConn = redisConnectUrl(net, rng, "redis://:wrong_password@127.0.0.1:56380/0")
   val badRejected = when (badConn) {
     is Ok -> {
       var bc = badConn.value.share()
@@ -59,6 +59,17 @@ private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String):
   cleanupKeys.push("clv:lb")
   cleanupKeys.push("clv:pipe:a")
   cleanupKeys.push("clv:pipe:b")
+  cleanupKeys.push("clv:pipe:fluent")
+  cleanupKeys.push("clv:setwith")
+  cleanupKeys.push("clv:mget:a")
+  cleanupKeys.push("clv:mget:b")
+  cleanupKeys.push("clv:scan:0")
+  cleanupKeys.push("clv:scan:1")
+  cleanupKeys.push("clv:scan:2")
+  cleanupKeys.push("clv:scan:3")
+  cleanupKeys.push("clv:scan:4")
+  cleanupKeys.push("clv:scan:5")
+  cleanupKeys.push("clv:lua:cnt")
   cleanupKeys.push("clv:rl:user42")
   val clean0 = client.delMany(net, cleanupKeys)
   when (clean0) { is Ok -> {}; is Err -> {} }
@@ -272,7 +283,7 @@ private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String):
   pass(out, "Pub/Sub (SUBSCRIBE + PUBLISH + readPush)")
 
   // 10. Live RESP3 (HELLO 3): verify RESP3 Map (HGETALL), Set (SMEMBERS), nested ZREVRANGE WITHSCORES
-  val r3Conn = redisConnectUrl(net, rng, "redis://:clever_secret@127.0.0.1:56379/0?protocol=3")
+  val r3Conn = redisConnectUrl(net, rng, "redis://:clever_secret@127.0.0.1:56380/0?protocol=3")
   var r3 = when (r3Conn) {
     is Ok -> r3Conn.value.share()
     is Err -> { client.close(net); return fail(out, "RESP3 HELLO 3 connect failed: ${r3Conn.error.format()}") }
@@ -296,18 +307,174 @@ private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String):
   if (!r3Ok) { client.close(net); return fail(out, "RESP3 HELLO 3 Map/Set/ZREVRANGE WITHSCORES failed") }
   pass(out, "RESP3 HELLO 3 live (Map HGETALL, Set SMEMBERS, nested ZREVRANGE WITHSCORES)")
 
-  // 11. Clean up and close primary client
+  // 11. v0.2.0 Fluent RedisConfigBuilder.connect
+  val builderConn = redisConfig()
+    .host("127.0.0.1")
+    .port(56380u64)
+    .password("clever_secret")
+    .db(0u64)
+    .clientName("clever-v02-builder")
+    .connect(net, rng)
+  val builderOk = when (builderConn) {
+    is Ok -> {
+      var bc = builderConn.value.share()
+      val bp = bc.ping(net)
+      bc.close(net)
+      when (bp) { is Ok -> bp.value; is Err -> false }
+    }
+    is Err -> false
+  }
+  if (!builderOk) { client.close(net); return fail(out, "RedisConfigBuilder.connect failed") }
+  pass(out, "RedisConfigBuilder fluent .host().port().password().connect() + PING")
+
+  // 12. v0.2.0 Fluent RedisPipeline builder + RedisPipelineResult typed accessors
+  val fluentRaw = redisPipeline()
+    .set("clv:pipe:fluent", b"99")
+    .incr("clv:pipe:fluent")
+    .get("clv:pipe:fluent")
+    .get("clv:pipe:missing_key")
+    .exec(client, net)
+  val fluentRawOk = when (fluentRaw) {
+    is Ok ->
+      fluentRaw.value.len == 4u64 &&
+        fluentRaw.value[0u64] == RespValue.SimpleString("OK") &&
+        fluentRaw.value[1u64] == RespValue.Integer(100i64) &&
+        fluentRaw.value[2u64] == RespValue.BulkString(b"100") &&
+        fluentRaw.value[3u64] == RespValue.Null
+    is Err -> false
+  }
+  if (!fluentRawOk) { client.close(net); return fail(out, "fluent redisPipeline().exec() failed") }
+
+  val fluentTyped = redisPipeline()
+    .ping()
+    .incrBy("clv:pipe:fluent", 23i64)
+    .get("clv:pipe:fluent")
+    .get("clv:pipe:missing_key")
+    .execTyped(client, net)
+  val fluentTypedOk = when (fluentTyped) {
+    is Ok -> {
+      val pr = fluentTyped.value.share()
+      val pr0 = pr.getStr(0u64)
+      val pr1 = pr.getInt(1u64)
+      val pr2 = pr.getOptStr(2u64)
+      val pr3 = pr.getOptStr(3u64)
+      (when (pr0) { is Ok -> pr0.value == "PONG"; is Err -> false }) &&
+        (when (pr1) { is Ok -> pr1.value == 123i64; is Err -> false }) &&
+        (when (pr2) { is Ok -> { val v = pr2.value.share(); v != null && v == "123" }; is Err -> false }) &&
+        (when (pr3) { is Ok -> { val v = pr3.value.share(); v == null }; is Err -> false })
+    }
+    is Err -> false
+  }
+  if (!fluentTypedOk) { client.close(net); return fail(out, "fluent redisPipeline().execTyped() failed") }
+  pass(out, "Fluent RedisPipeline .set().incr().get().exec() + RedisPipelineResult typed accessors")
+
+  // 13. v0.2.0 SetOpts / setWith (EX+NX, PX+XX)
+  val sw1 = client.setWith(net, "clv:setwith", b"v1", setOpts().ex(60u64).nx())
+  val sw2 = client.setWith(net, "clv:setwith", b"v2", setOpts().ex(60u64).nx())
+  val sw3 = client.setWith(net, "clv:setwith", b"v3", setOpts().px(45000u64).xx())
+  val swGet = client.getStr(net, "clv:setwith")
+  val swTtl = client.ttl(net, "clv:setwith")
+  val swOk = (when (sw1) { is Ok -> sw1.value; is Err -> false }) &&
+    (when (sw2) { is Ok -> !sw2.value; is Err -> false }) &&
+    (when (sw3) { is Ok -> sw3.value; is Err -> false }) &&
+    (when (swGet) { is Ok -> { val v = swGet.value.share(); v != null && v == "v3" }; is Err -> false }) &&
+    (when (swTtl) { is Ok -> swTtl.value > 0i64 && swTtl.value <= 45i64; is Err -> false })
+  if (!swOk) { client.close(net); return fail(out, "setWith + SetOpts failed") }
+  pass(out, "setWith(SetOpts): EX+NX creation, NX rejection, PX+XX update + TTL")
+
+  // 14. v0.2.0 MSET & MGET (with present & missing keys)
+  var msetPairs = Buf<RedisKv>()
+  msetPairs.push(RedisKv("clv:mget:a", b"alpha"))
+  msetPairs.push(RedisKv("clv:mget:b", b"beta"))
+  val msetRes = client.mset(net, msetPairs)
+  var mgetKeys = Buf<String>()
+  mgetKeys.push("clv:mget:a")
+  mgetKeys.push("clv:mget:missing")
+  mgetKeys.push("clv:mget:b")
+  val mgetRes = client.mget(net, mgetKeys)
+  val mgetOk = (when (msetRes) { is Ok -> msetRes.value; is Err -> false }) &&
+    (when (mgetRes) {
+      is Ok -> {
+        if (mgetRes.value.len != 3u64) { false } else {
+          val v0 = mgetRes.value[0u64].share()
+          val v1 = mgetRes.value[1u64].share()
+          val v2 = mgetRes.value[2u64].share()
+          v0 != null && v0 == "alpha" && v1 == null && v2 != null && v2 == "beta"
+        }
+      }
+      is Err -> false
+    })
+  if (!mgetOk) { client.close(net); return fail(out, "MSET/MGET failed") }
+  pass(out, "MSET + MGET (present keys + null for missing key)")
+
+  // 15. v0.2.0 Cursor SCAN / HSCAN / ZSCAN iteration across multiple keys
+  var scanPairs = Buf<RedisKv>()
+  scanPairs.push(RedisKv("clv:scan:0", b"0"))
+  scanPairs.push(RedisKv("clv:scan:1", b"1"))
+  scanPairs.push(RedisKv("clv:scan:2", b"2"))
+  scanPairs.push(RedisKv("clv:scan:3", b"3"))
+  scanPairs.push(RedisKv("clv:scan:4", b"4"))
+  scanPairs.push(RedisKv("clv:scan:5", b"5"))
+  val scanSeed = client.mset(net, scanPairs)
+  when (scanSeed) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "mset for scan failed") } }
+
+  var scanCursor = 0u64
+  var scanFound = 0u64
+  var scanDone = false
+  for (iter in 0u64 until 128u64) {
+    if (scanDone) { break }
+    val pageRes = client.scan(net, scanCursor, "clv:scan:*", 2u64)
+    when (pageRes) {
+      is Ok -> {
+        scanFound = scanFound + pageRes.value.items.len
+        scanCursor = pageRes.value.cursor
+        if (pageRes.value.isDone()) { scanDone = true }
+      }
+      is Err -> { client.close(net); return fail(out, "scan failed: ${pageRes.error.format()}") }
+    }
+  }
+  val hscanRes = client.hscan(net, "clv:hash", 0u64, "*", 10u64)
+  val zscanRes = client.zscan(net, "clv:lb", 0u64, "*", 10u64)
+  val hscanOk = when (hscanRes) { is Ok -> hscanRes.value.entries.len >= 1u64; is Err -> false }
+  val zscanOk = when (zscanRes) { is Ok -> zscanRes.value.entries.len >= 2u64; is Err -> false }
+  if (!scanDone || scanFound < 6u64 || !hscanOk || !zscanOk) {
+    client.close(net)
+    return fail(out, "SCAN/HSCAN/ZSCAN iteration failed (found=$scanFound)")
+  }
+  pass(out, "Cursor SCAN (iterated all 6 keys) + HSCAN + ZSCAN")
+
+  // 16. v0.2.0 Lua EVAL, SCRIPT LOAD & EVALSHA
+  val luaScript = "local cur = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1])); return cur * 2"
+  var luaKeys = Buf<String>()
+  luaKeys.push("clv:lua:cnt")
+  var luaArgs = Buf<Bytes>()
+  luaArgs.push(b"21")
+  val evalRes = client.eval(net, luaScript, luaKeys, luaArgs)
+  val evalOk = when (evalRes) { is Ok -> evalRes.value == RespValue.Integer(42i64); is Err -> false }
+
+  val shaRes = client.scriptLoad(net, luaScript)
+  val shaOk = when (shaRes) {
+    is Ok -> {
+      val sha = shaRes.value.share()
+      val es = client.evalSha(net, sha, luaKeys, luaArgs)
+      when (es) { is Ok -> es.value == RespValue.Integer(84i64); is Err -> false }
+    }
+    is Err -> false
+  }
+  if (!evalOk || !shaOk) { client.close(net); return fail(out, "Lua EVAL / SCRIPT LOAD / EVALSHA failed") }
+  pass(out, "Lua EVAL (42) + SCRIPT LOAD + EVALSHA (84)")
+
+  // 17. Clean up and close primary client
   val clean1 = client.delMany(net, cleanupKeys)
   when (clean1) { is Ok -> {}; is Err -> {} }
   client.close(net)
 
-  // 12. RedisPool: acquire, CLIENT ID, release, warm LIFO reuse, testOnAcquire, closeAll
-  val parsed = parseRedisUrl(url)
-  val cfg = when (parsed) {
-    is Ok -> parsed.value.clone()
-    is Err -> return fail(out, "parseRedisUrl for pool failed")
+  // 18. RedisPoolBuilder: fluent builder from URL, acquire, CLIENT ID, release, warm LIFO reuse, testOnAcquire, closeAll
+  val pbRes = redisPoolBuilderFromUrl(url)
+  var pool = when (pbRes) {
+    is Ok -> pbRes.value.share().maxSize(4u64).testOnAcquire(true).build()
+    is Err -> return fail(out, "redisPoolBuilderFromUrl failed")
   }
-  var pool = redisPoolNew(defaultRedisPoolConfig(cfg).withMaxSize(4u64).withTestOnAcquire(true))
 
   val p1Res = pool.acquire(net, rng)
   var p1 = when (p1Res) {
@@ -351,6 +518,6 @@ fun main(io: Io): U64 {
   var net = io.net
   var rng = io.rng
   var out = io.out
-  val url = "redis://:clever_secret@127.0.0.1:56379/0"
+  val url = "redis://:clever_secret@127.0.0.1:56380/0"
   runSuite(net, rng, out, url)
 }

@@ -2,10 +2,13 @@ package clever_redis
 
 // Pure CleverLang Redis RESP2/RESP3 client library (0 unsafe, 0 extern).
 // All modules in `src/` belong to the root `clever_redis` package:
-// - config.clvr:    RedisConfig and IANA redis:// / rediss:// URL parser
-// - resp.clvr:      RESP2 & RESP3 wire encoder and streaming incremental frame decoder
-// - transport.clvr: RedisStream (plain TCP + TLS 1.3 via tls13) with buffered reads
-// - client.clvr:    RedisClient (AUTH, HELLO 3, SELECT, pipelining, strings, hashes,
-//                   lists, sets, sorted sets, rate limiting, Pub/Sub)
-// - pool.clvr:      RedisPool connection pool (warm LIFO reuse, testOnAcquire, maxSize)
-// - laws.clvr:      Property-based & protocol specification laws
+// - config.clvr:       RedisConfig, RedisConfigBuilder, and IANA redis:// / rediss:// URL parser
+// - resp.clvr:         RESP2 & RESP3 wire encoder and streaming incremental frame decoder
+// - transport.clvr:    RedisStream (plain TCP + TLS 1.3 via tls13) with buffered reads
+// - client.clvr:       RedisClient (AUTH, HELLO 3, SELECT, SetOpts, SCAN/HSCAN/ZSCAN, MGET/MSET,
+//                      Lua EVAL/EVALSHA, pipelining, strings, hashes, lists, sets, sorted sets,
+//                      rate limiting, Pub/Sub)
+// - pipeline.clvr:     Fluent chainable RedisPipeline builder & typed RedisPipelineResult
+// - pool.clvr:         RedisPool connection pool & RedisPoolBuilder (warm LIFO reuse, testOnAcquire)
+// - async_client.clvr: M:N suspend async transport, RedisClient async commands, and async pipelines
+// - laws.clvr:         Property-based & protocol specification laws
