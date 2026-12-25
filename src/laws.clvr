@@ -1,0 +1,302 @@
+package clever_redis
+
+// Comprehensive property-based and deterministic specification laws for clever_redis.
+
+private fun roundtripMatches(v: &RespValue): Bool {
+  val wire = encodeRespValue(v)
+  val dec = tryDecodeResp(wire, 0u64)
+  when (dec) {
+    is RespDecodeResult.Frame -> dec.nextPos == wire.len && dec.value == v
+    else -> false
+  }
+}
+
+private fun allPrefixesIncomplete(wire: &Bytes): Bool {
+  var i = 0u64
+  while (i < wire.len) decreases (wire.len - i) {
+    var prefix = Bytes.withCapacity(i)
+    for (j in 0u64 until i) {
+      prefix.push(wire[j])
+    }
+    val dec = tryDecodeResp(prefix, 0u64)
+    val ok = when (dec) {
+      is RespDecodeResult.Incomplete -> true
+      else -> false
+    }
+    if (!ok) { return false }
+    i = i + 1u64
+  }
+  true
+}
+
+// ---- RESP2 & RESP3 primitive roundtrip laws -----------------------------------------------
+
+law resp_simple_string_roundtrip():
+  roundtripMatches(RespValue.SimpleString("PONG")) &&
+    roundtripMatches(RespValue.SimpleString("OK")) &&
+    roundtripMatches(RespValue.SimpleString(""))
+
+law resp_simple_error_roundtrip():
+  roundtripMatches(RespValue.SimpleError("ERR unknown command 'FOO'")) &&
+    roundtripMatches(RespValue.SimpleError("WRONGTYPE Operation against a key holding the wrong kind of value"))
+
+law resp_integer_roundtrip(n: I64):
+  roundtripMatches(RespValue.Integer(n))
+
+law resp_null_roundtrip_and_resp2_nulls(): {
+  val r3 = roundtripMatches(RespValue.Null)
+  val dBulk = tryDecodeResp(b"$-1\r\n", 0u64)
+  val dArr = tryDecodeResp(b"*-1\r\n", 0u64)
+  val okBulk = when (dBulk) {
+    is RespDecodeResult.Frame -> dBulk.nextPos == 5u64 && dBulk.value == RespValue.Null
+    else -> false
+  }
+  val okArr = when (dArr) {
+    is RespDecodeResult.Frame -> dArr.nextPos == 5u64 && dArr.value == RespValue.Null
+    else -> false
+  }
+  r3 && okBulk && okArr
+}
+
+law resp_bulk_string_binary_roundtrip(payload: Bytes):
+  roundtripMatches(RespValue.BulkString(payload))
+
+law resp_bulk_string_crlf_and_nul_safe(): {
+  val tricky = b"\x00hello\r\n$5\r\nworld\r\n\xff\xfe"
+  val wire = encodeRespValue(RespValue.BulkString(tricky.share()))
+  val dec = tryDecodeResp(wire, 0u64)
+  when (dec) {
+    is RespDecodeResult.Frame ->
+      dec.nextPos == wire.len && dec.value == RespValue.BulkString(tricky)
+    else -> false
+  }
+}
+
+law resp_boolean_roundtrip(b: Bool):
+  roundtripMatches(RespValue.Boolean(b))
+
+law resp_double_roundtrip():
+  roundtripMatches(RespValue.Double(0.0)) &&
+    roundtripMatches(RespValue.Double(3.14159)) &&
+    roundtripMatches(RespValue.Double(-42.5)) &&
+    roundtripMatches(RespValue.Double(1.0 / 0.0)) &&
+    roundtripMatches(RespValue.Double(-1.0 / 0.0))
+
+law resp_bignumber_roundtrip():
+  roundtripMatches(RespValue.BigNumber("3492890328409238509324850943850943825024385")) &&
+    roundtripMatches(RespValue.BigNumber("-99999999999999999999999999999"))
+
+// ---- RESP2 & RESP3 composite types (Array, Nested Array, Map, Set, Push) ------------------
+
+law resp_nested_array_roundtrip(): {
+  var inner = respSeqEmpty()
+  inner.push(RespValue.Integer(1i64))
+  inner.push(RespValue.BulkString(b"a\r\nb"))
+  inner.push(RespValue.Null)
+
+  var outer = respSeqEmpty()
+  outer.push(RespValue.SimpleString("OK"))
+  outer.push(RespValue.Array(inner))
+  outer.push(RespValue.Boolean(true))
+  outer.push(RespValue.Array(respSeqEmpty()))
+
+  roundtripMatches(RespValue.Array(outer))
+}
+
+law resp_map_roundtrip(): {
+  var entries = respMapEmpty()
+  entries.put(RespValue.BulkString(b"server"), RespValue.BulkString(b"redis"))
+  entries.put(RespValue.BulkString(b"proto"), RespValue.Integer(3i64))
+  entries.put(RespValue.BulkString(b"ready"), RespValue.Boolean(true))
+  roundtripMatches(RespValue.Map(entries))
+}
+
+law resp_set_and_push_roundtrip(): {
+  var setItems = respSeqEmpty()
+  setItems.push(RespValue.BulkString(b"alpha"))
+  setItems.push(RespValue.BulkString(b"beta"))
+
+  var pushItems = respSeqEmpty()
+  pushItems.push(RespValue.BulkString(b"message"))
+  pushItems.push(RespValue.BulkString(b"news"))
+  pushItems.push(RespValue.BulkString(b"hello world"))
+
+  roundtripMatches(RespValue.Set(setItems)) && roundtripMatches(RespValue.Push(pushItems))
+}
+
+// ---- Streaming, multi-frame, incomplete prefix & protocol error safety --------------------
+
+law resp_incomplete_prefixes_never_panic(): {
+  var inner = respSeqEmpty()
+  inner.push(RespValue.BulkString(b"k\r\nv"))
+  inner.push(RespValue.Integer(-12345i64))
+  inner.push(RespValue.Boolean(false))
+
+  val w1 = encodeRespValue(RespValue.Array(inner))
+  val w2 = encodeRespValue(RespValue.SimpleString("PONG"))
+  val w3 = encodeRespValue(RespValue.Double(12.25))
+  allPrefixesIncomplete(w1) && allPrefixesIncomplete(w2) && allPrefixesIncomplete(w3)
+}
+
+law resp_streaming_two_back_to_back_frames(): {
+  var stream = Bytes()
+  stream.append(b"+PONG\r\n")
+  stream.append(b":42\r\n")
+  stream.append(b"$3\r\nabc\r\n")
+
+  val d1 = tryDecodeResp(stream, 0u64)
+  when (d1) {
+    is RespDecodeResult.Frame -> {
+      if (d1.value == RespValue.SimpleString("PONG")) {
+        val d2 = tryDecodeResp(stream, d1.nextPos)
+        when (d2) {
+          is RespDecodeResult.Frame -> {
+            if (d2.value == RespValue.Integer(42i64)) {
+              val d3 = tryDecodeResp(stream, d2.nextPos)
+              when (d3) {
+                is RespDecodeResult.Frame ->
+                  d3.nextPos == stream.len && d3.value == RespValue.BulkString(b"abc")
+                else -> false
+              }
+            } else { false }
+          }
+          else -> false
+        }
+      } else { false }
+    }
+    else -> false
+  }
+}
+
+law resp_attributes_and_blob_error_and_verbatim(): {
+  // Attribute map skipped before actual reply
+  val attrWire = b"|1\r\n+key\r\n:99\r\n+OK\r\n"
+  val da = tryDecodeResp(attrWire, 0u64)
+  val okAttr = when (da) {
+    is RespDecodeResult.Frame -> da.nextPos == attrWire.len && da.value == RespValue.SimpleString("OK")
+    else -> false
+  }
+
+  // Blob error `!` maps to SimpleError
+  val blobErrWire = b"!11\r\nSYNTAX fail\r\n"
+  val de = tryDecodeResp(blobErrWire, 0u64)
+  val okErr = when (de) {
+    is RespDecodeResult.Frame -> de.nextPos == blobErrWire.len && de.value == RespValue.SimpleError("SYNTAX fail")
+    else -> false
+  }
+
+  // Verbatim string `=` strips 4-byte `txt:` prefix
+  val verbWire = b"=9\r\ntxt:hello\r\n"
+  val dv = tryDecodeResp(verbWire, 0u64)
+  val okVerb = when (dv) {
+    is RespDecodeResult.Frame -> dv.nextPos == verbWire.len && dv.value == RespValue.BulkString(b"hello")
+    else -> false
+  }
+
+  okAttr && okErr && okVerb
+}
+
+law resp_rejects_malformed_frames(): {
+  val badPrefix = tryDecodeResp(b"?bad\r\n", 0u64)
+  val badInt = tryDecodeResp(b":notanint\r\n", 0u64)
+  val badBulkCrlf = tryDecodeResp(b"$3\r\nabcXX", 0u64)
+  val badNegLen = tryDecodeResp(b"$-2\r\n", 0u64)
+  val p1 = when (badPrefix) { is RespDecodeResult.ProtocolError -> true; else -> false }
+  val p2 = when (badInt) { is RespDecodeResult.ProtocolError -> true; else -> false }
+  val p3 = when (badBulkCrlf) { is RespDecodeResult.ProtocolError -> true; else -> false }
+  val p4 = when (badNegLen) { is RespDecodeResult.ProtocolError -> true; else -> false }
+  p1 && p2 && p3 && p4
+}
+
+// ---- Command encoding laws ----------------------------------------------------------------
+
+law resp_encode_command_exact_wire(): {
+  var args = Buf<String>()
+  args.push("SET")
+  args.push("mykey")
+  args.push("val")
+  val wire = encodeCommandStr(args)
+  val expected = b"*3\r\n$3\r\nSET\r\n$5\r\nmykey\r\n$3\r\nval\r\n"
+  wire == expected
+}
+
+law resp_encode_command_decodes_as_array(k: Bytes, v: Bytes): {
+  var args = Buf<Bytes>()
+  args.push(b"SET")
+  args.push(k.share())
+  args.push(v.share())
+  val wire = encodeCommand(args)
+  val dec = tryDecodeResp(wire, 0u64)
+  when (dec) {
+    is RespDecodeResult.Frame -> {
+      val valOut = dec.value.share()
+      when (valOut) {
+        is RespValue.Array ->
+          dec.nextPos == wire.len &&
+            valOut.items.len() == 3u64 &&
+            valOut.items.get(0u64) == RespValue.BulkString(b"SET") &&
+            valOut.items.get(1u64) == RespValue.BulkString(k) &&
+            valOut.items.get(2u64) == RespValue.BulkString(v)
+        else -> false
+      }
+    }
+    else -> false
+  }
+}
+
+law resp_encode_inline_exact():
+  encodeInline("PING") == b"PING\r\n"
+
+// ---- URL parser laws ----------------------------------------------------------------------
+
+law config_parse_redis_full_url(): {
+  val r = parseRedisUrl("redis://alice:p%40ss@cache.local:6380/3?protocol=3&connect_timeout_ms=2500&command_timeout_ms=9000&client_name=worker1")
+  when (r) {
+    is Ok ->
+      !r.value.useTls &&
+        r.value.username == "alice" &&
+        r.value.password == "p@ss" &&
+        r.value.host == "cache.local" &&
+        r.value.port == 6380u64 &&
+        r.value.db == 3u64 &&
+        r.value.useResp3 &&
+        r.value.connectTimeoutMs == 2500u64 &&
+        r.value.commandTimeoutMs == 9000u64 &&
+        r.value.clientName == "worker1"
+    is Err -> false
+  }
+}
+
+law config_parse_rediss_tls_and_password_only(): {
+  val r1 = parseRedisUrl("rediss://:clever_secret@127.0.0.1:56379/2")
+  val r2 = parseRedisUrl("rediss://clever_secret@[::1]:6380/0")
+  val ok1 = when (r1) {
+    is Ok ->
+      r1.value.useTls &&
+        r1.value.username == "" &&
+        r1.value.password == "clever_secret" &&
+        r1.value.host == "127.0.0.1" &&
+        r1.value.port == 56379u64 &&
+        r1.value.db == 2u64
+    is Err -> false
+  }
+  val ok2 = when (r2) {
+    is Ok ->
+      r2.value.useTls &&
+        r2.value.username == "" &&
+        r2.value.password == "clever_secret" &&
+        r2.value.host == "::1" &&
+        r2.value.port == 6380u64 &&
+        r2.value.db == 0u64
+    is Err -> false
+  }
+  ok1 && ok2
+}
+
+law config_parse_rejects_bad_scheme_and_port(): {
+  val badScheme = parseRedisUrl("http://localhost:6379/0")
+  val badPort = parseRedisUrl("redis://localhost:99999/0")
+  val s1 = when (badScheme) { is Err -> true; is Ok -> false }
+  val s2 = when (badPort) { is Err -> true; is Ok -> false }
+  s1 && s2
+}

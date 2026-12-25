@@ -1,0 +1,356 @@
+import clever_redis.*
+
+// End-to-end integration test suite for clever-redis against a live Redis server.
+// Expected server:
+//   redis-server --port 56379 --requirepass clever_secret --save ""
+
+private fun fail(out: &mut Out, msg: &String): U64 {
+  out.write(b"FAIL: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+  1u64
+}
+
+private fun pass(out: &mut Out, msg: &String) {
+  out.write(b"PASS: ")
+  out.write(msg.utf8)
+  out.write(b"\n")
+}
+
+private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String): U64 {
+  // 1. Connect via redis:// URL with AUTH + PING + CLIENT ID
+  val connRes = redisConnectUrl(net, rng, url)
+  var client = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> return fail(out, "redisConnectUrl failed: ${connRes.error.format()}")
+  }
+
+  val pingRes = client.ping(net)
+  val pingOk = when (pingRes) {
+    is Ok -> pingRes.value
+    is Err -> { client.close(net); return fail(out, "ping failed: ${pingRes.error.format()}") }
+  }
+  if (!pingOk) { client.close(net); return fail(out, "ping returned false") }
+  pass(out, "Connect + AUTH + PING == PONG")
+
+  // Verify bad password is rejected
+  val badConn = redisConnectUrl(net, rng, "redis://:wrong_password@127.0.0.1:56379/0")
+  val badRejected = when (badConn) {
+    is Ok -> {
+      var bc = badConn.value.share()
+      bc.close(net)
+      false
+    }
+    is Err -> badConn.error.kind == RedisErrorKind.Auth
+  }
+  if (!badRejected) { client.close(net); return fail(out, "expected AUTH error on wrong password") }
+  pass(out, "AUTH rejects invalid password with RedisErrorKind.Auth")
+
+  // Clean up test keys before starting
+  var cleanupKeys = Buf<String>()
+  cleanupKeys.push("clv:str")
+  cleanupKeys.push("clv:bin")
+  cleanupKeys.push("clv:ttl")
+  cleanupKeys.push("clv:nx")
+  cleanupKeys.push("clv:cnt")
+  cleanupKeys.push("clv:hash")
+  cleanupKeys.push("clv:list")
+  cleanupKeys.push("clv:set")
+  cleanupKeys.push("clv:lb")
+  cleanupKeys.push("clv:pipe:a")
+  cleanupKeys.push("clv:pipe:b")
+  cleanupKeys.push("clv:rl:user42")
+  val clean0 = client.delMany(net, cleanupKeys)
+  when (clean0) { is Ok -> {}; is Err -> {} }
+
+  // 2. Strings, binary CRLF/NUL safety, TTL, SETEX, SETNX, INCR/INCRBY/DECR, EXISTS, DEL
+  val s1 = client.setStr(net, "clv:str", "hello clever-redis")
+  when (s1) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "setStr failed") } }
+
+  val g1 = client.getStr(net, "clv:str")
+  val g1Ok = when (g1) {
+    is Ok -> { val v = g1.value.share(); v != null && v == "hello clever-redis" }
+    is Err -> false
+  }
+  if (!g1Ok) { client.close(net); return fail(out, "getStr mismatch") }
+
+  val binPayload = b"\x00line1\r\n$4\r\nline2\r\n\xff"
+  val sb = client.set(net, "clv:bin", binPayload)
+  when (sb) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "binary set failed") } }
+  val gb = client.get(net, "clv:bin")
+  val gbOk = when (gb) {
+    is Ok -> { val v = gb.value.share(); v != null && v == binPayload }
+    is Err -> false
+  }
+  if (!gbOk) { client.close(net); return fail(out, "binary get CRLF/NUL mismatch") }
+
+  val gMiss = client.get(net, "clv:does_not_exist")
+  val missOk = when (gMiss) {
+    is Ok -> { val v = gMiss.value.share(); v == null }
+    is Err -> false
+  }
+  if (!missOk) { client.close(net); return fail(out, "expected null for missing key") }
+
+  val sx = client.setEx(net, "clv:ttl", 120u64, b"ephemeral")
+  when (sx) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "setEx failed") } }
+  val ttlRes = client.ttl(net, "clv:ttl")
+  val ttlOk = when (ttlRes) { is Ok -> ttlRes.value > 0i64 && ttlRes.value <= 120i64; is Err -> false }
+  if (!ttlOk) { client.close(net); return fail(out, "ttl out of expected range (1..120)") }
+
+  val nx1 = client.setNx(net, "clv:nx", b"first")
+  val nx2 = client.setNx(net, "clv:nx", b"second")
+  val nx1Ok = when (nx1) { is Ok -> nx1.value; is Err -> false }
+  val nx2Ok = when (nx2) { is Ok -> !nx2.value; is Err -> false }
+  if (!nx1Ok || !nx2Ok) { client.close(net); return fail(out, "setNx semantics failed") }
+
+  val i1 = client.incr(net, "clv:cnt")
+  val i2 = client.incrBy(net, "clv:cnt", 9i64)
+  val i3 = client.decr(net, "clv:cnt")
+  val cntOk = (when (i1) { is Ok -> i1.value == 1i64; is Err -> false }) &&
+    (when (i2) { is Ok -> i2.value == 10i64; is Err -> false }) &&
+    (when (i3) { is Ok -> i3.value == 9i64; is Err -> false })
+  if (!cntOk) { client.close(net); return fail(out, "incr/incrBy/decr failed") }
+
+  val ex1 = client.exists(net, "clv:cnt")
+  val del1 = client.del(net, "clv:cnt")
+  val ex2 = client.exists(net, "clv:cnt")
+  val exDelOk = (when (ex1) { is Ok -> ex1.value; is Err -> false }) &&
+    (when (del1) { is Ok -> del1.value == 1i64; is Err -> false }) &&
+    (when (ex2) { is Ok -> !ex2.value; is Err -> false })
+  if (!exDelOk) { client.close(net); return fail(out, "exists/del failed") }
+  pass(out, "Strings + binary CRLF/NUL + SETEX/TTL + SETNX + INCR/INCRBY/DECR + EXISTS/DEL")
+
+  // 3. Hashes (HSET, HGET, HGETALL, HDEL)
+  val h1 = client.hset(net, "clv:hash", "name", b"Ada")
+  val h2 = client.hset(net, "clv:hash", "role", b"engineer")
+  when (h1) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "hset #1 failed") } }
+  when (h2) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "hset #2 failed") } }
+
+  val hg = client.hgetStr(net, "clv:hash", "name")
+  val hgOk = when (hg) {
+    is Ok -> { val v = hg.value.share(); v != null && v == "Ada" }
+    is Err -> false
+  }
+  val hall = client.hgetAll(net, "clv:hash")
+  val hallOk = when (hall) { is Ok -> hall.value.len == 2u64; is Err -> false }
+  val hdelR = client.hdel(net, "clv:hash", "role")
+  val hdelOk = when (hdelR) { is Ok -> hdelR.value == 1i64; is Err -> false }
+  if (!hgOk || !hallOk || !hdelOk) { client.close(net); return fail(out, "hash commands failed") }
+  pass(out, "Hashes (HSET, HGET, HGETALL, HDEL)")
+
+  // 4. Lists (LPUSH, RPUSH, LRANGE, LLEN, LPOP, RPOP)
+  val lp0 = client.rpush(net, "clv:list", b"mid")
+  val lp1 = client.lpush(net, "clv:list", b"first")
+  val lp2 = client.rpush(net, "clv:list", b"last")
+  when (lp0) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "rpush #1 failed") } }
+  when (lp1) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "lpush #1 failed") } }
+  when (lp2) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "rpush #2 failed") } }
+  val ll = client.llen(net, "clv:list")
+  val lr = client.lrange(net, "clv:list", 0i64, -1i64)
+  val lp = client.lpop(net, "clv:list")
+  val rp = client.rpop(net, "clv:list")
+
+  val listOk = (when (ll) { is Ok -> ll.value == 3i64; is Err -> false }) &&
+    (when (lr) {
+      is Ok -> lr.value.len == 3u64 && lr.value[0u64] == b"first" && lr.value[1u64] == b"mid" && lr.value[2u64] == b"last"
+      is Err -> false
+    }) &&
+    (when (lp) { is Ok -> { val v = lp.value.share(); v != null && v == b"first" }; is Err -> false }) &&
+    (when (rp) { is Ok -> { val v = rp.value.share(); v != null && v == b"last" }; is Err -> false })
+  if (!listOk) { client.close(net); return fail(out, "list commands failed") }
+  pass(out, "Lists (LPUSH, RPUSH, LRANGE, LLEN, LPOP, RPOP)")
+
+  // 5. Sets (SADD, SMEMBERS, SISMEMBER, SREM)
+  val sa1 = client.sadd(net, "clv:set", b"red")
+  val sa2 = client.sadd(net, "clv:set", b"blue")
+  when (sa1) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "sadd #1 failed") } }
+  when (sa2) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "sadd #2 failed") } }
+  val sm = client.smembers(net, "clv:set")
+  val si1 = client.sismember(net, "clv:set", b"red")
+  val sr1 = client.srem(net, "clv:set", b"red")
+  val si2 = client.sismember(net, "clv:set", b"red")
+  val setOk = (when (sm) { is Ok -> sm.value.len == 2u64; is Err -> false }) &&
+    (when (si1) { is Ok -> si1.value; is Err -> false }) &&
+    (when (sr1) { is Ok -> sr1.value == 1i64; is Err -> false }) &&
+    (when (si2) { is Ok -> !si2.value; is Err -> false })
+  if (!setOk) { client.close(net); return fail(out, "set commands failed") }
+  pass(out, "Sets (SADD, SMEMBERS, SISMEMBER, SREM)")
+
+  // 6. Sorted Sets / Leaderboard (ZADD, ZINCRBY, ZSCORE, ZRANGE, ZREVRANGE, ZREVRANGE WITHSCORES, ZCARD, ZREM)
+  val za1 = client.zadd(net, "clv:lb", 100.0, b"alice")
+  val za2 = client.zadd(net, "clv:lb", 250.0, b"bob")
+  val za3 = client.zadd(net, "clv:lb", 180.0, b"carol")
+  when (za1) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "zadd #1 failed") } }
+  when (za2) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "zadd #2 failed") } }
+  when (za3) { is Ok -> {}; is Err -> { client.close(net); return fail(out, "zadd #3 failed") } }
+  val zInc = client.zincrBy(net, "clv:lb", 200.0, b"alice") // alice -> 300.0
+  val zSc = client.zscore(net, "clv:lb", b"alice")
+  val zRev = client.zrevRange(net, "clv:lb", 0i64, -1i64)
+  val zRevScores = client.zrevRangeWithScores(net, "clv:lb", 0i64, 1i64)
+  val zAsc = client.zrange(net, "clv:lb", 0i64, 0i64)
+  val zCnt = client.zcard(net, "clv:lb")
+  val zRm = client.zrem(net, "clv:lb", b"carol")
+
+  val zOk = (when (zInc) { is Ok -> zInc.value == 300.0; is Err -> false }) &&
+    (when (zSc) { is Ok -> { val v = zSc.value; v != null && v == 300.0 }; is Err -> false }) &&
+    (when (zRev) {
+      is Ok -> zRev.value.len == 3u64 && zRev.value[0u64] == b"alice" && zRev.value[1u64] == b"bob" && zRev.value[2u64] == b"carol"
+      is Err -> false
+    }) &&
+    (when (zRevScores) {
+      is Ok -> {
+        if (zRevScores.value.len != 2u64) { false } else {
+          val e0 = zRevScores.value[0u64].share()
+          val e1 = zRevScores.value[1u64].share()
+          e0.member == b"alice" && e0.score == 300.0 && e1.member == b"bob" && e1.score == 250.0
+        }
+      }
+      is Err -> false
+    }) &&
+    (when (zAsc) { is Ok -> zAsc.value.len == 1u64 && zAsc.value[0u64] == b"carol"; is Err -> false }) &&
+    (when (zCnt) { is Ok -> zCnt.value == 3i64; is Err -> false }) &&
+    (when (zRm) { is Ok -> zRm.value == 1i64; is Err -> false })
+  if (!zOk) { client.close(net); return fail(out, "sorted set leaderboard commands failed") }
+  pass(out, "Sorted Sets (ZADD, ZINCRBY, ZSCORE, ZRANGE, ZREVRANGE, WITHSCORES, ZCARD, ZREM)")
+
+  // 7. Single-round-trip Pipeline (SET + INCR + INCR + GET)
+  var cmd1 = Buf<Bytes>(); cmd1.push(b"SET"); cmd1.push(b"clv:pipe:a"); cmd1.push(b"41")
+  var cmd2 = Buf<Bytes>(); cmd2.push(b"INCR"); cmd2.push(b"clv:pipe:a")
+  var cmd3 = Buf<Bytes>(); cmd3.push(b"GET"); cmd3.push(b"clv:pipe:a")
+  var batch = Buf<Buf<Bytes>>()
+  batch.push(cmd1)
+  batch.push(cmd2)
+  batch.push(cmd3)
+
+  val pipeRes = client.pipeline(net, batch)
+  val pipeOk = when (pipeRes) {
+    is Ok ->
+      pipeRes.value.len == 3u64 &&
+        pipeRes.value[0u64] == RespValue.SimpleString("OK") &&
+        pipeRes.value[1u64] == RespValue.Integer(42i64) &&
+        pipeRes.value[2u64] == RespValue.BulkString(b"42")
+    is Err -> false
+  }
+  if (!pipeOk) { client.close(net); return fail(out, "pipeline batch failed") }
+  pass(out, "Pipeline single-round-trip batch (SET + INCR + GET)")
+
+  // 8. Fixed-window Rate Limiter (limit=3, window=60s: hits 1..3 allowed, hit 4 rejected)
+  val rl1 = client.checkRateLimit(net, "clv:rl:user42", 3i64, 60u64)
+  val rl2 = client.checkRateLimit(net, "clv:rl:user42", 3i64, 60u64)
+  val rl3 = client.checkRateLimit(net, "clv:rl:user42", 3i64, 60u64)
+  val rl4 = client.checkRateLimit(net, "clv:rl:user42", 3i64, 60u64)
+  val rlOk = (when (rl1) { is Ok -> rl1.value.allowed && rl1.value.count == 1i64 && rl1.value.remaining == 2i64; is Err -> false }) &&
+    (when (rl2) { is Ok -> rl2.value.allowed && rl2.value.count == 2i64 && rl2.value.remaining == 1i64; is Err -> false }) &&
+    (when (rl3) { is Ok -> rl3.value.allowed && rl3.value.count == 3i64 && rl3.value.remaining == 0i64; is Err -> false }) &&
+    (when (rl4) { is Ok -> !rl4.value.allowed && rl4.value.count == 4i64 && rl4.value.remaining == 0i64 && rl4.value.retryAfterSecs > 0i64; is Err -> false })
+  if (!rlOk) { client.close(net); return fail(out, "checkRateLimit failed") }
+  pass(out, "Rate limiter checkRateLimit(3, 60s): 3 allowed, 4th denied with retryAfter > 0")
+
+  // 9. Pub/Sub (subscriber client + publisher client)
+  val subConn = redisConnectUrl(net, rng, url)
+  var subClient = when (subConn) {
+    is Ok -> subConn.value.share()
+    is Err -> { client.close(net); return fail(out, "subscriber connect failed") }
+  }
+  val subRes = subClient.subscribe(net, "clv:events")
+  val subOk = when (subRes) { is Ok -> subRes.value == 1i64; is Err -> false }
+  if (!subOk) { subClient.close(net); client.close(net); return fail(out, "subscribe failed") }
+
+  val pubRes = client.publish(net, "clv:events", b"order_created:99")
+  val pubOk = when (pubRes) { is Ok -> pubRes.value >= 1i64; is Err -> false }
+  val msgRes = subClient.readPush(net, 5000u64)
+  val msgOk = when (msgRes) {
+    is Ok -> msgRes.value.kind == "message" &&
+      msgRes.value.channel == "clv:events" &&
+      msgRes.value.payload == b"order_created:99"
+    is Err -> false
+  }
+  val unsubRes = subClient.unsubscribe(net, "clv:events")
+  when (unsubRes) { is Ok -> {}; is Err -> {} }
+  subClient.close(net)
+  if (!pubOk || !msgOk) { client.close(net); return fail(out, "Pub/Sub publish/readPush failed") }
+  pass(out, "Pub/Sub (SUBSCRIBE + PUBLISH + readPush)")
+
+  // 10. Live RESP3 (HELLO 3): verify RESP3 Map (HGETALL), Set (SMEMBERS), nested ZREVRANGE WITHSCORES
+  val r3Conn = redisConnectUrl(net, rng, "redis://:clever_secret@127.0.0.1:56379/0?protocol=3")
+  var r3 = when (r3Conn) {
+    is Ok -> r3Conn.value.share()
+    is Err -> { client.close(net); return fail(out, "RESP3 HELLO 3 connect failed: ${r3Conn.error.format()}") }
+  }
+  val r3h = r3.hgetAll(net, "clv:hash")
+  val r3s = r3.smembers(net, "clv:set")
+  val r3z = r3.zrevRangeWithScores(net, "clv:lb", 0i64, 1i64)
+  val r3Ok = r3.isResp3() &&
+    (when (r3h) { is Ok -> r3h.value.len == 1u64; is Err -> false }) &&
+    (when (r3s) { is Ok -> r3s.value.len == 1u64; is Err -> false }) &&
+    (when (r3z) {
+      is Ok -> {
+        if (r3z.value.len != 2u64) { false } else {
+          val ze0 = r3z.value[0u64].share()
+          ze0.member == b"alice" && ze0.score == 300.0
+        }
+      }
+      is Err -> false
+    })
+  r3.close(net)
+  if (!r3Ok) { client.close(net); return fail(out, "RESP3 HELLO 3 Map/Set/ZREVRANGE WITHSCORES failed") }
+  pass(out, "RESP3 HELLO 3 live (Map HGETALL, Set SMEMBERS, nested ZREVRANGE WITHSCORES)")
+
+  // 11. Clean up and close primary client
+  val clean1 = client.delMany(net, cleanupKeys)
+  when (clean1) { is Ok -> {}; is Err -> {} }
+  client.close(net)
+
+  // 12. RedisPool: acquire, CLIENT ID, release, warm LIFO reuse, testOnAcquire, closeAll
+  val parsed = parseRedisUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return fail(out, "parseRedisUrl for pool failed")
+  }
+  var pool = redisPoolNew(defaultRedisPoolConfig(cfg).withMaxSize(4u64).withTestOnAcquire(true))
+
+  val p1Res = pool.acquire(net, rng)
+  var p1 = when (p1Res) {
+    is Ok -> p1Res.value.share()
+    is Err -> return fail(out, "pool.acquire #1 failed: ${p1Res.error.format()}")
+  }
+  val id1Res = p1.clientId(net)
+  val id1 = when (id1Res) {
+    is Ok -> id1Res.value
+    is Err -> { pool.release(net, p1); pool.closeAll(net); return fail(out, "CLIENT ID #1 failed") }
+  }
+  pool.release(net, p1)
+  if (pool.idleCount() != 1u64 || pool.activeCount() != 0u64) {
+    pool.closeAll(net)
+    return fail(out, "pool counts wrong after release")
+  }
+
+  val p2Res = pool.acquire(net, rng)
+  var p2 = when (p2Res) {
+    is Ok -> p2Res.value.share()
+    is Err -> { pool.closeAll(net); return fail(out, "pool.acquire #2 failed: ${p2Res.error.format()}") }
+  }
+  val id2Res = p2.clientId(net)
+  val id2 = when (id2Res) {
+    is Ok -> id2Res.value
+    is Err -> { pool.release(net, p2); pool.closeAll(net); return fail(out, "CLIENT ID #2 failed") }
+  }
+  pool.release(net, p2)
+  pool.closeAll(net)
+
+  if (id1 != id2) {
+    return fail(out, "pool did not reuse warm connection (clientId $id1 != $id2)")
+  }
+  pass(out, "RedisPool acquire/release + testOnAcquire + warm LIFO reuse (CLIENT ID=$id1)")
+
+  out.write(b"ALL REDIS INTEGRATION TESTS PASSED!\n")
+  0u64
+}
+
+fun main(io: Io): U64 {
+  var net = io.net
+  var rng = io.rng
+  var out = io.out
+  val url = "redis://:clever_secret@127.0.0.1:56379/0"
+  runSuite(net, rng, out, url)
+}

@@ -1,0 +1,322 @@
+package clever_redis
+
+import tls13.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// Unified Redis transport over `Net`:
+// - Plain TCP (`redis://`)
+// - Direct TLS 1.3 (`rediss://`) using CleverLang's sans-I/O `tls13` package (0 unsafe, 0 extern)
+// - Buffered streaming RESP2/RESP3 frame reader
+
+private const REDIS_TLS_ERR: U64 = 18446744073709551360u64
+private const REDIS_TLS_IN_BUF: U64 = 65536u64
+private const REDIS_TLS_OUT_BUF: U64 = 20480u64
+private const REDIS_RX_CHUNK: U64 = 16384u64
+private const REDIS_RX_COMPACT_THRESHOLD: U64 = 32768u64
+
+data RedisStream(
+  val h: U64,
+  val isTls: Bool,
+  val st: Bytes,
+  val wk: Bytes,
+  val ks: Array<Secret<U8>, 3072>,
+  val tlsIn: Bytes,
+  val tlsInPos: U64,
+  val tlsInLen: U64,
+  val tlsOut: Bytes,
+  val rxBuf: Bytes,
+  val rxPos: U64,
+  val err: String
+)
+
+fun redisStreamClosed(): RedisStream =
+  RedisStream(
+    0u64,
+    false,
+    Bytes(),
+    Bytes(),
+    [0u8; 3072],
+    Bytes(),
+    0u64,
+    0u64,
+    Bytes(),
+    Bytes(),
+    0u64,
+    "closed"
+  )
+
+fun RedisStream.isOpen(&this): Bool = this.h != 0u64 && this.err.utf8.len == 0u64
+
+private fun redisSendAllRaw(net: &mut Net, c: U64, src: &Bytes): Bool {
+  var put = 0u64
+  for (k in 0u64 until src.len + 1u64) {
+    if (put >= src.len) { break }
+    val n = net.send(c, src.sub(put, src.len - put))
+    if (n == 0u64 || n > src.len - put) { return false }
+    put = put + n
+  }
+  put == src.len
+}
+
+private fun redisTlsDrain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= REDIS_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!redisSendAllRaw(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+private fun redisTlsHandshakeOnSocket(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<RedisStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(REDIS_TLS_OUT_BUF)
+  var inb = Bytes.zeros(REDIS_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!redisTlsDrain(net, c, st, wk, out)) {
+    return Err("TLS 1.3 connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= REDIS_TLS_ERR) { return Err("TLS 1.3 engine error during handshake") }
+    if ((s & 8u64) != 0u64) {
+      redisTlsDrain(net, c, st, wk, out)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(RedisStream(c, true, st, wk, ks, inb, pos, len, out, Bytes(), 0u64, ""))
+    }
+    if (pos >= len) {
+      val n = net.recvTimeout(c, inb, timeoutMs)
+      if (n == 0u64 || n == fsFail || n == netAgain) {
+        val why = if (n == netAgain) { "timed out" } else { "closed" }
+        return Err("TLS 1.3 handshake $why")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= REDIS_TLS_ERR || used > len - pos) { return Err("TLS 1.3 feed error during handshake") }
+    pos = pos + used
+    if (!redisTlsDrain(net, c, st, wk, out)) { return Err("TLS 1.3 send failed during handshake") }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  Err("TLS 1.3 handshake did not complete")
+}
+
+// Open a Redis TCP stream, upgrading immediately to TLS 1.3 when `cfg.useTls` is true (`rediss://`).
+fun redisStreamOpen(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &RedisConfig,
+  nowSecs: U64
+): Result<RedisStream, String> {
+  val c = net.connectTimeout(cfg.host.utf8, cfg.port, cfg.connectTimeoutMs)
+  if (c == 0u64) {
+    return Err("cannot connect to Redis at ${cfg.host}:${cfg.port}")
+  }
+  net.setNoDelay(c, 1u64)
+
+  if (!cfg.useTls) {
+    return Ok(RedisStream(c, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, ""))
+  }
+
+  if (cfg.caAnchors.len == 0u64) {
+    net.close(c)
+    return Err("rediss:// TLS 1.3 enabled but no CA trust anchors (caAnchors) were configured")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until cfg.caAnchors.len) {
+    val sock = if (i == 0u64) {
+      c
+    } else {
+      val c2 = net.connectTimeout(cfg.host.utf8, cfg.port, cfg.connectTimeoutMs)
+      if (c2 == 0u64) { return Err("cannot reconnect to ${cfg.host}:${cfg.port} for next CA anchor") }
+      net.setNoDelay(c2, 1u64)
+      c2
+    }
+    val anchor = cfg.caAnchors[i].share()
+    val hs = redisTlsHandshakeOnSocket(net, rng, sock, cfg.host.utf8, anchor, nowSecs, cfg.connectTimeoutMs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(sock)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+// Write all bytes over plain TCP or TLS 1.3.
+fun RedisStream.writeAll(&mut this, net: &mut Net, payload: &Bytes): Result<Bool, String> {
+  if (!this.isOpen()) { return Err("stream is closed: ${this.err}") }
+  if (!this.isTls) {
+    val ok = redisSendAllRaw(net, this.h, payload)
+    if (!ok) {
+      this = this.copy(err = "write failed on TCP socket")
+      return Err("write failed on TCP socket")
+    }
+    return Ok(true)
+  }
+
+  var st = this.st.share()
+  var wk = this.wk.share()
+  var out = this.tlsOut.share()
+  var inb = this.tlsIn.share()
+  var rx = this.rxBuf.share()
+  this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var ks = this.ks
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= REDIS_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!redisTlsDrain(net, this.h, st, wk, out)) { why = "TLS 1.3 socket send failed"; break }
+  }
+  this = RedisStream(this.h, true, st, wk, ks, inb, this.tlsInPos, this.tlsInLen, out, rx, this.rxPos, why.share())
+  if (why.utf8.len > 0u64) { return Err(why) }
+  Ok(true)
+}
+
+// Receive up to `buf.len` plaintext bytes from the stream.
+private fun redisStreamRecvChunk(s0: &mut RedisStream, net: &mut Net, buf: &mut Bytes, timeoutMs: U64): Result<U64, String> {
+  if (!s0.isOpen()) { return Err("stream is closed: ${s0.err}") }
+  if (!s0.isTls) {
+    val n = net.recvTimeout(s0.h, buf, timeoutMs)
+    if (n == netAgain) { return Err("read timed out after ${timeoutMs}ms") }
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(err = "socket recv failed")
+      return Err("socket recv failed")
+    }
+    if (n == 0u64) {
+      s0 = s0.copy(err = "connection closed by peer")
+      return Err("connection closed by peer")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  var rx = s0.rxBuf.share()
+  val h = s0.h
+  val rxPos = s0.rxPos
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = s0.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes(), tlsIn = Bytes(), rxBuf = Bytes())
+  var res = 0u64
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= REDIS_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= REDIS_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { why = "TLS 1.3 connection closed by peer"; break }
+    if (pos >= len) {
+      val n = net.recvTimeout(h, inb, timeoutMs)
+      if (n == netAgain) { why = "TLS 1.3 read timed out"; break }
+      if (n == 0u64) { why = "TLS 1.3 connection closed unexpectedly"; break }
+      if (n == fsFail) { why = "TLS 1.3 socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= REDIS_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!redisTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  val errStr = if (why.utf8.len > 0u64) { why } else { "" }
+  s0 = RedisStream(h, true, st, wk, ks, inb, pos, len, out, rx, rxPos, errStr.share())
+  if (errStr.utf8.len > 0u64) { return Err(errStr) }
+  Ok(res)
+}
+
+// Read and decode the next complete RESP2/RESP3 frame from the buffered stream.
+fun RedisStream.readResp(&mut this, net: &mut Net, timeoutMs: U64): Result<RespValue, String> {
+  var tmp = Bytes.zeros(REDIS_RX_CHUNK)
+  for (step in 0u64 until 1048576u64) {
+    val dec = tryDecodeResp(this.rxBuf, this.rxPos)
+    when (dec) {
+      is RespDecodeResult.Frame -> {
+        val nextPos = dec.nextPos
+        if (nextPos >= this.rxBuf.len) {
+          this = this.copy(rxBuf = Bytes(), rxPos = 0u64)
+        } else if (nextPos >= REDIS_RX_COMPACT_THRESHOLD) {
+          val rem = this.rxBuf.sub(nextPos, this.rxBuf.len - nextPos).toBuf()
+          this = this.copy(rxBuf = rem, rxPos = 0u64)
+        } else {
+          this = this.copy(rxPos = nextPos)
+        }
+        return Ok(dec.value.share())
+      }
+      is RespDecodeResult.ProtocolError -> {
+        this = this.copy(err = dec.reason.share())
+        return Err(dec.reason.share())
+      }
+      is RespDecodeResult.Incomplete -> {
+        val n = redisStreamRecvChunk(this, net, tmp, timeoutMs)?
+        var rx = this.rxBuf.share()
+        var pos = this.rxPos
+        this = this.copy(rxBuf = Bytes())
+        if (pos > 0u64 && pos >= rx.len) {
+          rx = Bytes()
+          pos = 0u64
+        }
+        rx.append(tmp.sub(0u64, n))
+        this = this.copy(rxBuf = rx, rxPos = pos)
+      }
+    }
+  }
+  Err("exceeded maximum RESP frame read iterations")
+}
+
+// Gracefully close the transport (TLS close_notify + TCP close).
+fun RedisStream.close(&mut this, net: &mut Net) {
+  if (this.h == 0u64) { return }
+  if (this.isTls && this.err.utf8.len == 0u64) {
+    var st = this.st.share()
+    var wk = this.wk.share()
+    var out = this.tlsOut.share()
+    this = this.copy(st = Bytes(), wk = Bytes(), tlsOut = Bytes())
+    var ks = this.ks
+    if (tls13_close(st, wk, ks) == 0u64) {
+      redisTlsDrain(net, this.h, st, wk, out)
+    }
+  }
+  net.close(this.h)
+  this = redisStreamClosed()
+}

@@ -1,0 +1,998 @@
+package clever_redis
+
+import std.strings.{fromUtf8Lossy, stringBuilder}
+
+// High-level Redis RESP2/RESP3 client API (pure CleverLang, 0 unsafe, 0 extern).
+// Supports: AUTH (password-only & ACL user+pass), HELLO 3 (optional RESP3), SELECT, PING,
+// raw `cmd`, single-round-trip `pipeline`, Strings, Hashes, Lists, Sets, Sorted Sets
+// (leaderboards), fixed-window rate limiting (`checkRateLimit`), and Pub/Sub.
+
+// ---- Error & helper types -----------------------------------------------------------------
+
+@derive(Eq, Show)
+enum RedisErrorKind {
+  Config,
+  Io,
+  Tls,
+  Auth,
+  Protocol,
+  Server,
+  TypeMismatch,
+  Closed,
+  Pool
+}
+
+data RedisError(
+  val kind: RedisErrorKind,
+  val message: String
+)
+
+fun redisErr(kind: RedisErrorKind, msg: String): RedisError = RedisError(kind, msg)
+fun RedisError.format(&this): String = this.message.share()
+
+@derive(Eq)
+data RedisKv(
+  val field: String,
+  val value: Bytes
+)
+
+data RedisZEntry(
+  val member: Bytes,
+  val score: F64
+)
+
+impl Eq for RedisZEntry {
+  fun eq(&this, other: &RedisZEntry): Bool =
+    this.member == other.member && this.score.toBits() == other.score.toBits()
+}
+
+@derive(Eq)
+data RateLimitResult(
+  val allowed: Bool,
+  val count: I64,
+  val remaining: I64,
+  val retryAfterSecs: I64
+)
+
+@derive(Eq)
+data RedisPubSubMsg(
+  val kind: String,
+  val channel: String,
+  val payload: Bytes
+)
+
+// ---- Formatting helpers -------------------------------------------------------------------
+
+private fun strToBytes(s: &String): Bytes {
+  var out = Bytes.withCapacity(s.utf8.len)
+  out.append(s.utf8)
+  out
+}
+
+private fun bytesClone(b: &Bytes): Bytes {
+  var out = Bytes.withCapacity(b.len)
+  out.append(b)
+  out
+}
+
+private fun i64ToBytes(n: I64): Bytes {
+  var sb = stringBuilder()
+  sb.addI64(n)
+  sb.build().utf8
+}
+
+private fun u64ToBytes(n: U64): Bytes {
+  var sb = stringBuilder()
+  sb.addU64(n)
+  sb.build().utf8
+}
+
+private fun f64ToBytes(v: F64): Bytes {
+  var sb = stringBuilder()
+  sb.addF64(v)
+  sb.build().utf8
+}
+
+// ---- RedisClient --------------------------------------------------------------------------
+
+data RedisClient(
+  val stream: RedisStream,
+  val config: RedisConfig,
+  val protocolVersion: U64,
+  val inPubSub: Bool,
+  val closed: Bool
+)
+
+fun RedisClient.isOpen(&this): Bool = !this.closed && this.stream.isOpen()
+fun RedisClient.isResp3(&this): Bool = this.protocolVersion == 3u64
+fun RedisClient.isInPubSub(&this): Bool = this.inPubSub
+
+private fun clientWithStream(
+  c: &RedisClient,
+  stream: RedisStream,
+  proto: U64,
+  inPubSub: Bool,
+  closed: Bool
+): RedisClient =
+  RedisClient(stream, c.config.clone(), proto, inPubSub, closed)
+
+private fun setClientProto(c: &mut RedisClient, proto: U64) {
+  val st = c.stream.share()
+  c = clientWithStream(c, st, proto, c.inPubSub, c.closed)
+}
+
+private fun setClientPubSub(c: &mut RedisClient, pubsub: Bool) {
+  val st = c.stream.share()
+  c = clientWithStream(c, st, c.protocolVersion, pubsub, c.closed)
+}
+
+private fun redisStreamWrite(stream: &mut RedisStream, net: &mut Net, payload: &Bytes): Result<Bool, RedisError> {
+  val r = stream.writeAll(net, payload)
+  when (r) {
+    is Ok -> Ok(true)
+    is Err -> Err(redisErr(RedisErrorKind.Io, r.error.share()))
+  }
+}
+
+private fun redisStreamRead(stream: &mut RedisStream, net: &mut Net, timeoutMs: U64): Result<RespValue, RedisError> {
+  val r = stream.readResp(net, timeoutMs)
+  when (r) {
+    is Ok -> Ok(r.value.share())
+    is Err -> Err(redisErr(RedisErrorKind.Io, r.error.share()))
+  }
+}
+
+private fun clientSendBytes(c: &mut RedisClient, net: &mut Net, wire: &Bytes): Result<Bool, RedisError> {
+  if (!c.isOpen()) { return Err(redisErr(RedisErrorKind.Closed, "Redis client is closed")) }
+  var st = c.stream.share()
+  c = clientWithStream(c, redisStreamClosed(), c.protocolVersion, c.inPubSub, c.closed)
+  val r = redisStreamWrite(st, net, wire)
+  c = clientWithStream(c, st, c.protocolVersion, c.inPubSub, c.closed)
+  r
+}
+
+private fun clientReadFrameTimeout(c: &mut RedisClient, net: &mut Net, timeoutMs: U64): Result<RespValue, RedisError> {
+  if (!c.isOpen()) { return Err(redisErr(RedisErrorKind.Closed, "Redis client is closed")) }
+  var st = c.stream.share()
+  c = clientWithStream(c, redisStreamClosed(), c.protocolVersion, c.inPubSub, c.closed)
+  val r = redisStreamRead(st, net, timeoutMs)
+  c = clientWithStream(c, st, c.protocolVersion, c.inPubSub, c.closed)
+  r
+}
+
+private fun clientReadFrame(c: &mut RedisClient, net: &mut Net): Result<RespValue, RedisError> {
+  val t = c.config.commandTimeoutMs
+  clientReadFrameTimeout(c, net, t)
+}
+
+private fun checkServerError(v: &RespValue): Result<Bool, RedisError> {
+  val err = v.asError()
+  if (err != null) {
+    return Err(redisErr(RedisErrorKind.Server, err))
+  }
+  Ok(true)
+}
+
+private fun expectOkSimple(v: &RespValue): Result<Bool, RedisError> {
+  checkServerError(v)?
+  when (v) {
+    is RespValue.SimpleString -> Ok(v.text == "OK")
+    is RespValue.Null -> Ok(false)
+    else -> Err(redisErr(RedisErrorKind.TypeMismatch, "expected SimpleString OK or Null"))
+  }
+}
+
+private fun expectI64(v: &RespValue): Result<I64, RedisError> {
+  checkServerError(v)?
+  val n = v.asI64()
+  if (n == null) { return Err(redisErr(RedisErrorKind.TypeMismatch, "expected Redis integer reply")) }
+  Ok(n)
+}
+
+private fun expectOptBytes(v: &RespValue): Result<Bytes?, RedisError> {
+  checkServerError(v)?
+  when (v) {
+    is RespValue.Null -> Ok(null)
+    is RespValue.BulkString -> Ok(v.payload.share())
+    is RespValue.SimpleString -> Ok(strToBytes(v.text))
+    else -> Err(redisErr(RedisErrorKind.TypeMismatch, "expected Redis bulk string or null"))
+  }
+}
+
+private fun expectBytesList(v: &RespValue): Result<Buf<Bytes>, RedisError> {
+  checkServerError(v)?
+  val seq = when (v) {
+    is RespValue.Array -> v.items.clone()
+    is RespValue.Set -> v.items.clone()
+    is RespValue.Null -> return Ok(Buf<Bytes>())
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "expected Redis array or set"))
+  }
+  var out = Buf<Bytes>()
+  for (i in 0u64 until seq.len()) {
+    val item = seq.get(i)
+    val bs = item.asBytes()
+    if (bs == null) {
+      return Err(redisErr(RedisErrorKind.TypeMismatch, "non-string element in Redis array reply"))
+    }
+    out.push(bs)
+  }
+  Ok(out)
+}
+
+// ---- Connection & Handshake ---------------------------------------------------------------
+
+// Execute a raw Redis command and return its decoded `RespValue` (errors on RESP SimpleError).
+fun RedisClient.cmd(&mut this, net: &mut Net, args: &Buf<Bytes>): Result<RespValue, RedisError> {
+  val wire = encodeCommand(args)
+  clientSendBytes(this, net, wire)?
+  val resp = clientReadFrame(this, net)?
+  checkServerError(resp)?
+  Ok(resp)
+}
+
+// Execute a raw Redis command whose arguments are UTF-8 strings.
+fun RedisClient.cmdStr(&mut this, net: &mut Net, args: &Buf<String>): Result<RespValue, RedisError> {
+  var raw = Buf<Bytes>()
+  for (i in 0u64 until args.len) {
+    raw.push(strToBytes(args[i]))
+  }
+  this.cmd(net, raw)
+}
+
+// Execute a raw command and return the raw `RespValue` without converting SimpleError into Err.
+fun RedisClient.cmdRaw(&mut this, net: &mut Net, args: &Buf<Bytes>): Result<RespValue, RedisError> {
+  val wire = encodeCommand(args)
+  clientSendBytes(this, net, wire)?
+  clientReadFrame(this, net)
+}
+
+// Authenticate on an established connection (`AUTH password` or `AUTH username password`).
+fun RedisClient.auth(&mut this, net: &mut Net, username: &String, password: &String): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"AUTH")
+  if (username.utf8.len > 0u64) {
+    args.push(strToBytes(username))
+  }
+  args.push(strToBytes(password))
+  val r = this.cmdRaw(net, args)?
+  val err = r.asError()
+  if (err != null) {
+    return Err(redisErr(RedisErrorKind.Auth, err))
+  }
+  Ok(true)
+}
+
+// Negotiate protocol version via `HELLO <protoVer>` (2 or 3), optionally with AUTH & SETNAME.
+fun RedisClient.hello(
+  &mut this,
+  net: &mut Net,
+  protoVer: U64,
+  username: &String,
+  password: &String,
+  clientName: &String
+): Result<RespValue, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"HELLO")
+  args.push(u64ToBytes(protoVer))
+  if (password.utf8.len > 0u64) {
+    args.push(b"AUTH")
+    val user = if (username.utf8.len > 0u64) { username.share() } else { "default" }
+    args.push(strToBytes(user))
+    args.push(strToBytes(password))
+  }
+  if (clientName.utf8.len > 0u64) {
+    args.push(b"SETNAME")
+    args.push(strToBytes(clientName))
+  }
+  val resp = this.cmdRaw(net, args)?
+  val err = resp.asError()
+  if (err != null) {
+    val kind = if (password.utf8.len > 0u64) { RedisErrorKind.Auth } else { RedisErrorKind.Server }
+    return Err(redisErr(kind, err))
+  }
+  setClientProto(this, protoVer)
+  Ok(resp)
+}
+
+// Switch logical database (`SELECT db`).
+fun RedisClient.selectDb(&mut this, net: &mut Net, db: U64): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SELECT")
+  args.push(u64ToBytes(db))
+  val r = this.cmd(net, args)?
+  expectOkSimple(r)
+}
+
+// Connect to Redis with explicit `nowSecs` for TLS 1.3 certificate validity checks.
+fun redisConnectAt(
+  net: &mut Net,
+  rng: &mut Rng,
+  cfg: &RedisConfig,
+  nowSecs: U64
+): Result<RedisClient, RedisError> {
+  val opened = redisStreamOpen(net, rng, cfg, nowSecs)
+  val stream = when (opened) {
+    is Ok -> opened.value.share()
+    is Err -> {
+      val kind = if (cfg.useTls) { RedisErrorKind.Tls } else { RedisErrorKind.Io }
+      return Err(redisErr(kind, opened.error.share()))
+    }
+  }
+
+  var client = RedisClient(stream, cfg.clone(), 2u64, false, false)
+
+  if (cfg.useResp3) {
+    val hr = client.hello(net, 3u64, cfg.username, cfg.password, cfg.clientName)
+    when (hr) {
+      is Ok -> {}
+      is Err -> {
+        client.close(net)
+        return Err(hr.error.share())
+      }
+    }
+  } else {
+    if (cfg.password.utf8.len > 0u64) {
+      val ar = client.auth(net, cfg.username, cfg.password)
+      when (ar) {
+        is Ok -> {}
+        is Err -> {
+          client.close(net)
+          return Err(ar.error.share())
+        }
+      }
+    }
+    if (cfg.clientName.utf8.len > 0u64) {
+      var snArgs = Buf<Bytes>()
+      snArgs.push(b"CLIENT")
+      snArgs.push(b"SETNAME")
+      snArgs.push(strToBytes(cfg.clientName))
+      // Best-effort: older/restricted servers may forbid CLIENT SETNAME
+      val sn = client.cmdRaw(net, snArgs)
+      when (sn) {
+        is Ok -> {}
+        is Err -> {
+          client.close(net)
+          return Err(sn.error.share())
+        }
+      }
+    }
+  }
+
+  if (cfg.db > 0u64) {
+    val sr = client.selectDb(net, cfg.db)
+    when (sr) {
+      is Ok -> {}
+      is Err -> {
+        client.close(net)
+        return Err(sr.error.share())
+      }
+    }
+  }
+
+  Ok(client)
+}
+
+fun redisConnect(net: &mut Net, rng: &mut Rng, cfg: &RedisConfig): Result<RedisClient, RedisError> =
+  redisConnectAt(net, rng, cfg, 0u64)
+
+fun redisConnectUrl(net: &mut Net, rng: &mut Rng, url: &String): Result<RedisClient, RedisError> {
+  val parsed = parseRedisUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return Err(redisErr(RedisErrorKind.Config, parsed.error.share()))
+  }
+  redisConnectAt(net, rng, cfg, 0u64)
+}
+
+// ---- Health, Identity & Pipelining --------------------------------------------------------
+
+fun RedisClient.ping(&mut this, net: &mut Net): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"PING")
+  val r = this.cmd(net, args)?
+  val s = r.asString()
+  Ok(s != null && s == "PONG")
+}
+
+fun RedisClient.clientId(&mut this, net: &mut Net): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"CLIENT")
+  args.push(b"ID")
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+// Execute a batch of commands in a single network write round-trip and return each reply in order.
+// Individual server errors are returned as `RespValue.SimpleError` entries so the pipeline stays aligned.
+fun RedisClient.pipeline(&mut this, net: &mut Net, commands: &Buf<Buf<Bytes>>): Result<Buf<RespValue>, RedisError> {
+  if (commands.len == 0u64) { return Ok(Buf<RespValue>()) }
+  var wire = Bytes.withCapacity(commands.len * 32u64)
+  for (i in 0u64 until commands.len) {
+    appendCommand(wire, commands[i])
+  }
+  clientSendBytes(this, net, wire)?
+  var replies = Buf<RespValue>()
+  for (i in 0u64 until commands.len) {
+    val frame = clientReadFrame(this, net)?
+    replies.push(frame)
+  }
+  Ok(replies)
+}
+
+// ---- Strings & Keys -----------------------------------------------------------------------
+
+fun RedisClient.get(&mut this, net: &mut Net, key: &String): Result<Bytes?, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"GET")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectOptBytes(r)
+}
+
+fun RedisClient.getStr(&mut this, net: &mut Net, key: &String): Result<String?, RedisError> {
+  val b = this.get(net, key)?
+  if (b == null) { return Ok(null) }
+  Ok(fromUtf8Lossy(b))
+}
+
+fun RedisClient.set(&mut this, net: &mut Net, key: &String, value: &Bytes): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SET")
+  args.push(strToBytes(key))
+  args.push(bytesClone(value))
+  val r = this.cmd(net, args)?
+  expectOkSimple(r)
+}
+
+fun RedisClient.setStr(&mut this, net: &mut Net, key: &String, value: &String): Result<Bool, RedisError> =
+  this.set(net, key, value.utf8)
+
+fun RedisClient.setEx(&mut this, net: &mut Net, key: &String, ttlSecs: U64, value: &Bytes): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SETEX")
+  args.push(strToBytes(key))
+  args.push(u64ToBytes(ttlSecs))
+  args.push(bytesClone(value))
+  val r = this.cmd(net, args)?
+  expectOkSimple(r)
+}
+
+fun RedisClient.setNx(&mut this, net: &mut Net, key: &String, value: &Bytes): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SET")
+  args.push(strToBytes(key))
+  args.push(bytesClone(value))
+  args.push(b"NX")
+  val r = this.cmd(net, args)?
+  expectOkSimple(r)
+}
+
+fun RedisClient.del(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"DEL")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.delMany(&mut this, net: &mut Net, keys: &Buf<String>): Result<I64, RedisError> {
+  if (keys.len == 0u64) { return Ok(0i64) }
+  var args = Buf<Bytes>()
+  args.push(b"DEL")
+  for (i in 0u64 until keys.len) {
+    args.push(strToBytes(keys[i]))
+  }
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.exists(&mut this, net: &mut Net, key: &String): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"EXISTS")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  val n = expectI64(r)?
+  Ok(n > 0i64)
+}
+
+fun RedisClient.incr(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"INCR")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.incrBy(&mut this, net: &mut Net, key: &String, delta: I64): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"INCRBY")
+  args.push(strToBytes(key))
+  args.push(i64ToBytes(delta))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.decr(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"DECR")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.expire(&mut this, net: &mut Net, key: &String, secs: U64): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"EXPIRE")
+  args.push(strToBytes(key))
+  args.push(u64ToBytes(secs))
+  val r = this.cmd(net, args)?
+  val n = expectI64(r)?
+  Ok(n != 0i64)
+}
+
+fun RedisClient.ttl(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"TTL")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+// ---- Hashes -------------------------------------------------------------------------------
+
+fun RedisClient.hget(&mut this, net: &mut Net, key: &String, field: &String): Result<Bytes?, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"HGET")
+  args.push(strToBytes(key))
+  args.push(strToBytes(field))
+  val r = this.cmd(net, args)?
+  expectOptBytes(r)
+}
+
+fun RedisClient.hgetStr(&mut this, net: &mut Net, key: &String, field: &String): Result<String?, RedisError> {
+  val b = this.hget(net, key, field)?
+  if (b == null) { return Ok(null) }
+  Ok(fromUtf8Lossy(b))
+}
+
+fun RedisClient.hset(&mut this, net: &mut Net, key: &String, field: &String, value: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"HSET")
+  args.push(strToBytes(key))
+  args.push(strToBytes(field))
+  args.push(bytesClone(value))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.hdel(&mut this, net: &mut Net, key: &String, field: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"HDEL")
+  args.push(strToBytes(key))
+  args.push(strToBytes(field))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+// Handles both RESP2 flat array `[field, val, ...]` and RESP3 `Map`.
+fun RedisClient.hgetAll(&mut this, net: &mut Net, key: &String): Result<Buf<RedisKv>, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"HGETALL")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  var out = Buf<RedisKv>()
+  when (r) {
+    is RespValue.Map -> {
+      val m = r.entries.clone()
+      for (i in 0u64 until m.len()) {
+        val kVal = m.keyAt(i)
+        val vVal = m.valAt(i)
+        val k = kVal.asString() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "HGETALL map key not string"))
+        val v = vVal.asBytes() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "HGETALL map val not bytes"))
+        out.push(RedisKv(k, v))
+      }
+      return Ok(out)
+    }
+    is RespValue.Array -> {
+      val seq = r.items.clone()
+      if (seq.len() % 2u64 != 0u64) {
+        return Err(redisErr(RedisErrorKind.Protocol, "HGETALL returned odd number of array elements"))
+      }
+      var i = 0u64
+      while (i + 1u64 < seq.len()) decreases (seq.len() - i) {
+        val kVal = seq.get(i)
+        val vVal = seq.get(i + 1u64)
+        val k = kVal.asString() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "HGETALL field not string"))
+        val v = vVal.asBytes() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "HGETALL value not bytes"))
+        out.push(RedisKv(k, v))
+        i = i + 2u64
+      }
+      return Ok(out)
+    }
+    is RespValue.Null -> return Ok(out)
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "unexpected HGETALL reply type"))
+  }
+}
+
+// ---- Lists --------------------------------------------------------------------------------
+
+fun RedisClient.lpush(&mut this, net: &mut Net, key: &String, value: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"LPUSH")
+  args.push(strToBytes(key))
+  args.push(bytesClone(value))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.rpush(&mut this, net: &mut Net, key: &String, value: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"RPUSH")
+  args.push(strToBytes(key))
+  args.push(bytesClone(value))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.lpop(&mut this, net: &mut Net, key: &String): Result<Bytes?, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"LPOP")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectOptBytes(r)
+}
+
+fun RedisClient.rpop(&mut this, net: &mut Net, key: &String): Result<Bytes?, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"RPOP")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectOptBytes(r)
+}
+
+fun RedisClient.lrange(&mut this, net: &mut Net, key: &String, start: I64, stop: I64): Result<Buf<Bytes>, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"LRANGE")
+  args.push(strToBytes(key))
+  args.push(i64ToBytes(start))
+  args.push(i64ToBytes(stop))
+  val r = this.cmd(net, args)?
+  expectBytesList(r)
+}
+
+fun RedisClient.llen(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"LLEN")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+// ---- Sets ---------------------------------------------------------------------------------
+
+fun RedisClient.sadd(&mut this, net: &mut Net, key: &String, member: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SADD")
+  args.push(strToBytes(key))
+  args.push(bytesClone(member))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.srem(&mut this, net: &mut Net, key: &String, member: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SREM")
+  args.push(strToBytes(key))
+  args.push(bytesClone(member))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.smembers(&mut this, net: &mut Net, key: &String): Result<Buf<Bytes>, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SMEMBERS")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectBytesList(r)
+}
+
+fun RedisClient.sismember(&mut this, net: &mut Net, key: &String, member: &Bytes): Result<Bool, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SISMEMBER")
+  args.push(strToBytes(key))
+  args.push(bytesClone(member))
+  val r = this.cmd(net, args)?
+  val n = expectI64(r)?
+  Ok(n != 0i64)
+}
+
+// ---- Sorted Sets (Leaderboards) -----------------------------------------------------------
+
+fun RedisClient.zadd(&mut this, net: &mut Net, key: &String, score: F64, member: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZADD")
+  args.push(strToBytes(key))
+  args.push(f64ToBytes(score))
+  args.push(bytesClone(member))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.zincrBy(&mut this, net: &mut Net, key: &String, delta: F64, member: &Bytes): Result<F64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZINCRBY")
+  args.push(strToBytes(key))
+  args.push(f64ToBytes(delta))
+  args.push(bytesClone(member))
+  val r = this.cmd(net, args)?
+  val f = r.asF64()
+  if (f == null) { return Err(redisErr(RedisErrorKind.TypeMismatch, "ZINCRBY reply is not a float")) }
+  Ok(f)
+}
+
+fun RedisClient.zscore(&mut this, net: &mut Net, key: &String, member: &Bytes): Result<F64?, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZSCORE")
+  args.push(strToBytes(key))
+  args.push(bytesClone(member))
+  val r = this.cmd(net, args)?
+  if (r.isNull()) { return Ok(null) }
+  val f = r.asF64()
+  if (f == null) { return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSCORE reply is not a float or null")) }
+  Ok(f)
+}
+
+fun RedisClient.zrange(&mut this, net: &mut Net, key: &String, start: I64, stop: I64): Result<Buf<Bytes>, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZRANGE")
+  args.push(strToBytes(key))
+  args.push(i64ToBytes(start))
+  args.push(i64ToBytes(stop))
+  val r = this.cmd(net, args)?
+  expectBytesList(r)
+}
+
+fun RedisClient.zrevRange(&mut this, net: &mut Net, key: &String, start: I64, stop: I64): Result<Buf<Bytes>, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZREVRANGE")
+  args.push(strToBytes(key))
+  args.push(i64ToBytes(start))
+  args.push(i64ToBytes(stop))
+  val r = this.cmd(net, args)?
+  expectBytesList(r)
+}
+
+// Handles both RESP2 flat `[member, score, ...]` and RESP3 nested `[[member, score], ...]`.
+fun RedisClient.zrevRangeWithScores(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  start: I64,
+  stop: I64
+): Result<Buf<RedisZEntry>, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZREVRANGE")
+  args.push(strToBytes(key))
+  args.push(i64ToBytes(start))
+  args.push(i64ToBytes(stop))
+  args.push(b"WITHSCORES")
+  val r = this.cmd(net, args)?
+  var out = Buf<RedisZEntry>()
+  val seq = when (r) {
+    is RespValue.Array -> r.items.clone()
+    is RespValue.Null -> return Ok(out)
+    else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "unexpected ZREVRANGE WITHSCORES reply"))
+  }
+  if (seq.len() == 0u64) { return Ok(out) }
+
+  // Detect RESP3 nested pair array vs RESP2 flat alternating array
+  val first = seq.get(0u64)
+  val isNested = when (first) {
+    is RespValue.Array -> true
+    else -> false
+  }
+
+  if (isNested) {
+    for (i in 0u64 until seq.len()) {
+      val pair = seq.get(i)
+      when (pair) {
+        is RespValue.Array -> {
+          val pSeq = pair.items.clone()
+          if (pSeq.len() < 2u64) {
+            return Err(redisErr(RedisErrorKind.Protocol, "malformed RESP3 ZREVRANGE pair"))
+          }
+          val mVal = pSeq.get(0u64)
+          val sVal = pSeq.get(1u64)
+          val m = mVal.asBytes() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSET member not bytes"))
+          val sc = sVal.asF64() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSET score not float"))
+          out.push(RedisZEntry(m, sc))
+        }
+        else -> return Err(redisErr(RedisErrorKind.TypeMismatch, "expected nested array in RESP3 ZREVRANGE"))
+      }
+    }
+    return Ok(out)
+  }
+
+  if (seq.len() % 2u64 != 0u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "odd element count in RESP2 ZREVRANGE WITHSCORES"))
+  }
+  var i = 0u64
+  while (i + 1u64 < seq.len()) decreases (seq.len() - i) {
+    val mVal = seq.get(i)
+    val sVal = seq.get(i + 1u64)
+    val m = mVal.asBytes() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSET member not bytes"))
+    val sc = sVal.asF64() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "ZSET score not float"))
+    out.push(RedisZEntry(m, sc))
+    i = i + 2u64
+  }
+  Ok(out)
+}
+
+fun RedisClient.zcard(&mut this, net: &mut Net, key: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZCARD")
+  args.push(strToBytes(key))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+fun RedisClient.zrem(&mut this, net: &mut Net, key: &String, member: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"ZREM")
+  args.push(strToBytes(key))
+  args.push(bytesClone(member))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+// ---- Fixed-Window Rate Limiter ------------------------------------------------------------
+
+// Check & record a hit against a fixed-window rate limit key.
+// Uses a pipelined `INCR` + `TTL` round-trip, arming `EXPIRE` on the first hit (or if TTL missing).
+fun RedisClient.checkRateLimit(
+  &mut this,
+  net: &mut Net,
+  key: &String,
+  limit: I64,
+  windowSecs: U64
+): Result<RateLimitResult, RedisError> {
+  var cIncr = Buf<Bytes>()
+  cIncr.push(b"INCR")
+  cIncr.push(strToBytes(key))
+
+  var cTtl = Buf<Bytes>()
+  cTtl.push(b"TTL")
+  cTtl.push(strToBytes(key))
+
+  var batch = Buf<Buf<Bytes>>()
+  batch.push(cIncr)
+  batch.push(cTtl)
+
+  val replies = this.pipeline(net, batch)?
+  if (replies.len != 2u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "rate limit pipeline returned unexpected count"))
+  }
+
+  val count = expectI64(replies[0u64])?
+  var ttlVal = expectI64(replies[1u64])?
+
+  if (count == 1i64 || ttlVal < 0i64) {
+    this.expire(net, key, windowSecs)?
+    ttlVal = windowSecs.truncI64()
+  }
+
+  val allowed = count <= limit
+  val remaining = if (count < limit) { limit - count } else { 0i64 }
+  val retryAfter = if (allowed) { 0i64 } else if (ttlVal > 0i64) { ttlVal } else { 1i64 }
+  Ok(RateLimitResult(allowed, count, remaining, retryAfter))
+}
+
+// ---- Pub/Sub ------------------------------------------------------------------------------
+
+fun RedisClient.publish(&mut this, net: &mut Net, channel: &String, message: &Bytes): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"PUBLISH")
+  args.push(strToBytes(channel))
+  args.push(bytesClone(message))
+  val r = this.cmd(net, args)?
+  expectI64(r)
+}
+
+// Subscribe to `channel`, placing the connection into Pub/Sub mode and returning the active subscription count.
+fun RedisClient.subscribe(&mut this, net: &mut Net, channel: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"SUBSCRIBE")
+  args.push(strToBytes(channel))
+  val wire = encodeCommand(args)
+  clientSendBytes(this, net, wire)?
+  setClientPubSub(this, true)
+  val frame = clientReadFrame(this, net)?
+  checkServerError(frame)?
+  val seq = when (frame) {
+    is RespValue.Array -> frame.items.clone()
+    is RespValue.Push -> frame.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.Protocol, "unexpected SUBSCRIBE confirmation frame"))
+  }
+  if (seq.len() < 3u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "truncated SUBSCRIBE confirmation"))
+  }
+  val cntVal = seq.get(2u64)
+  val cnt = cntVal.asI64() ?: 1i64
+  Ok(cnt)
+}
+
+// Unsubscribe from `channel`, returning the remaining active subscription count.
+fun RedisClient.unsubscribe(&mut this, net: &mut Net, channel: &String): Result<I64, RedisError> {
+  var args = Buf<Bytes>()
+  args.push(b"UNSUBSCRIBE")
+  args.push(strToBytes(channel))
+  val wire = encodeCommand(args)
+  clientSendBytes(this, net, wire)?
+  val frame = clientReadFrame(this, net)?
+  checkServerError(frame)?
+  val seq = when (frame) {
+    is RespValue.Array -> frame.items.clone()
+    is RespValue.Push -> frame.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.Protocol, "unexpected UNSUBSCRIBE confirmation frame"))
+  }
+  val cnt = if (seq.len() >= 3u64) {
+    val cv = seq.get(2u64)
+    cv.asI64() ?: 0i64
+  } else {
+    0i64
+  }
+  if (cnt == 0i64) {
+    setClientPubSub(this, false)
+  }
+  Ok(cnt)
+}
+
+// Read the next Pub/Sub push frame (RESP2 `Array` or RESP3 `Push`) with a custom timeout.
+fun RedisClient.readPush(&mut this, net: &mut Net, timeoutMs: U64): Result<RedisPubSubMsg, RedisError> {
+  val frame = clientReadFrameTimeout(this, net, timeoutMs)?
+  checkServerError(frame)?
+  val seq = when (frame) {
+    is RespValue.Array -> frame.items.clone()
+    is RespValue.Push -> frame.items.clone()
+    else -> return Err(redisErr(RedisErrorKind.Protocol, "expected Array or Push frame in readPush"))
+  }
+  if (seq.len() < 3u64) {
+    return Err(redisErr(RedisErrorKind.Protocol, "Pub/Sub push frame has fewer than 3 elements"))
+  }
+  val kVal = seq.get(0u64)
+  val kind = kVal.asString() ?: return Err(redisErr(RedisErrorKind.TypeMismatch, "push kind not string"))
+  // For `pmessage`, elements are [kind, pattern, channel, payload]; for `message`, [kind, channel, payload]
+  if (kind == "pmessage" && seq.len() >= 4u64) {
+    val cVal = seq.get(2u64)
+    val pVal = seq.get(3u64)
+    val ch = cVal.asString() ?: ""
+    val pl = pVal.asBytes() ?: Bytes()
+    return Ok(RedisPubSubMsg(kind, ch, pl))
+  }
+  val cVal = seq.get(1u64)
+  val pVal = seq.get(2u64)
+  val ch = cVal.asString() ?: ""
+  val pl = pVal.asBytes() ?: Bytes()
+  Ok(RedisPubSubMsg(kind, ch, pl))
+}
+
+// ---- Graceful Close -----------------------------------------------------------------------
+
+fun RedisClient.close(&mut this, net: &mut Net) {
+  if (this.closed) { return }
+  var st = this.stream.share()
+  val wasOpen = st.isOpen()
+  val pubsub = this.inPubSub
+  this = clientWithStream(this, redisStreamClosed(), this.protocolVersion, false, true)
+  if (wasOpen && !pubsub) {
+    var args = Buf<Bytes>()
+    args.push(b"QUIT")
+    val wire = encodeCommand(args)
+    val wr = st.writeAll(net, wire)
+    when (wr) {
+      is Ok -> {}
+      is Err -> {}
+    }
+  }
+  st.close(net)
+}

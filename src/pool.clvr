@@ -1,0 +1,121 @@
+package clever_redis
+
+// Lightweight Redis connection pool with warm LIFO reuse, `maxSize` enforcement,
+// optional `testOnAcquire` (`PING`) health checks, and automatic broken/PubSub eviction.
+
+data RedisPoolConfig(
+  val redisConfig: RedisConfig,
+  val maxSize: U64,
+  val testOnAcquire: Bool
+)
+
+fun defaultRedisPoolConfig(cfg: RedisConfig): RedisPoolConfig =
+  RedisPoolConfig(cfg, 16u64, false)
+
+fun RedisPoolConfig.clone(&this): RedisPoolConfig =
+  RedisPoolConfig(this.redisConfig.clone(), this.maxSize, this.testOnAcquire)
+
+fun RedisPoolConfig.withMaxSize(this, maxSize: U64): RedisPoolConfig =
+  RedisPoolConfig(this.redisConfig.clone(), if (maxSize == 0u64) { 1u64 } else { maxSize }, this.testOnAcquire)
+
+fun RedisPoolConfig.withTestOnAcquire(this, test: Bool): RedisPoolConfig =
+  RedisPoolConfig(this.redisConfig.clone(), this.maxSize, test)
+
+data RedisPool(
+  val config: RedisPoolConfig,
+  val idle: Buf<RedisClient>,
+  val checkedOut: U64
+)
+
+fun redisPoolNew(cfg: RedisPoolConfig): RedisPool =
+  RedisPool(cfg, Buf<RedisClient>(), 0u64)
+
+fun redisPoolFromUrl(url: &String, maxSize: U64): Result<RedisPool, RedisError> {
+  val parsed = parseRedisUrl(url)
+  val cfg = when (parsed) {
+    is Ok -> parsed.value.clone()
+    is Err -> return Err(redisErr(RedisErrorKind.Config, parsed.error.share()))
+  }
+  Ok(redisPoolNew(defaultRedisPoolConfig(cfg).withMaxSize(maxSize)))
+}
+
+fun RedisPool.idleCount(&this): U64 = this.idle.len
+fun RedisPool.activeCount(&this): U64 = this.checkedOut
+fun RedisPool.totalCount(&this): U64 = this.idle.len + this.checkedOut
+
+// Acquire a healthy warm connection (LIFO) or open a fresh one up to `maxSize`.
+fun RedisPool.acquire(&mut this, net: &mut Net, rng: &mut Rng): Result<RedisClient, RedisError> {
+  val poolCfg = this.config.clone()
+  var idleBuf = this.idle.share()
+  val active = this.checkedOut
+  this = RedisPool(poolCfg.clone(), Buf<RedisClient>(), active)
+
+  while (idleBuf.len > 0u64) decreases (idleBuf.len) {
+    val popped = idleBuf.pop()
+    if (popped != null) {
+      var client = popped
+      if (client.isOpen() && !client.isInPubSub()) {
+        var healthy = true
+        if (poolCfg.testOnAcquire) {
+          val pr = client.ping(net)
+          healthy = when (pr) {
+            is Ok -> pr.value
+            is Err -> false
+          }
+        }
+        if (healthy) {
+          this = RedisPool(poolCfg, idleBuf, active + 1u64)
+          return Ok(client)
+        }
+      }
+      client.close(net)
+    }
+  }
+
+  this = RedisPool(poolCfg.clone(), idleBuf, active)
+
+  if (active >= poolCfg.maxSize) {
+    return Err(redisErr(RedisErrorKind.Pool, "Redis connection pool exhausted (maxSize=${poolCfg.maxSize})"))
+  }
+
+  val conn = redisConnect(net, rng, poolCfg.redisConfig)?
+  this = RedisPool(poolCfg, this.idle.share(), active + 1u64)
+  Ok(conn)
+}
+
+// Return a connection to the pool for LIFO reuse; broken, Pub/Sub, or excess connections are closed.
+fun RedisPool.release(&mut this, net: &mut Net, clientIn: RedisClient) {
+  val poolCfg = this.config.clone()
+  var idleBuf = this.idle.share()
+  val newActive = if (this.checkedOut > 0u64) { this.checkedOut - 1u64 } else { 0u64 }
+  this = RedisPool(poolCfg.clone(), Buf<RedisClient>(), newActive)
+
+  var client = clientIn
+  if (!client.isOpen() || client.isInPubSub()) {
+    client.close(net)
+    this = RedisPool(poolCfg, idleBuf, newActive)
+    return
+  }
+
+  if (idleBuf.len + newActive < poolCfg.maxSize) {
+    idleBuf.push(client)
+  } else {
+    client.close(net)
+  }
+  this = RedisPool(poolCfg, idleBuf, newActive)
+}
+
+// Close all idle connections held in the pool.
+fun RedisPool.closeAll(&mut this, net: &mut Net) {
+  val poolCfg = this.config.clone()
+  var idleBuf = this.idle.share()
+  val active = this.checkedOut
+  this = RedisPool(poolCfg, Buf<RedisClient>(), active)
+  while (idleBuf.len > 0u64) decreases (idleBuf.len) {
+    val popped = idleBuf.pop()
+    if (popped != null) {
+      var c = popped
+      c.close(net)
+    }
+  }
+}

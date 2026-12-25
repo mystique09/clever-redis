@@ -1,0 +1,314 @@
+package clever_redis
+
+import std.strings.{parseU64, stringBuilder}
+
+// Connection configuration for a Redis client (RESP2/RESP3, plain TCP or TLS 1.3).
+data RedisConfig(
+  val host: String,
+  val port: U64,
+  val username: String,
+  val password: String,
+  val db: U64,
+  val useTls: Bool,
+  val useResp3: Bool,
+  val clientName: String,
+  val caAnchors: Buf<Bytes>,
+  val connectTimeoutMs: U64,
+  val commandTimeoutMs: U64
+)
+
+fun defaultRedisConfig(): RedisConfig =
+  RedisConfig(
+    "127.0.0.1",
+    6379u64,
+    "",
+    "",
+    0u64,
+    false,
+    false,
+    "clever-redis",
+    Buf<Bytes>(),
+    10000u64,
+    30000u64
+  )
+
+fun RedisConfig.clone(&this): RedisConfig =
+  RedisConfig(
+    this.host.share(),
+    this.port,
+    this.username.share(),
+    this.password.share(),
+    this.db,
+    this.useTls,
+    this.useResp3,
+    this.clientName.share(),
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    this.commandTimeoutMs
+  )
+
+// Builder-style helpers on RedisConfig.
+fun RedisConfig.withHost(this, host: String): RedisConfig = this.copy(host = host)
+fun RedisConfig.withPort(this, port: U64): RedisConfig = this.copy(port = port)
+fun RedisConfig.withUsername(this, username: String): RedisConfig = this.copy(username = username)
+fun RedisConfig.withPassword(this, password: String): RedisConfig = this.copy(password = password)
+fun RedisConfig.withDb(this, db: U64): RedisConfig = this.copy(db = db)
+fun RedisConfig.withTls(this, enabled: Bool): RedisConfig = this.copy(useTls = enabled)
+fun RedisConfig.withResp3(this, enabled: Bool): RedisConfig = this.copy(useResp3 = enabled)
+fun RedisConfig.withClientName(this, name: String): RedisConfig = this.copy(clientName = name)
+fun RedisConfig.withCaAnchors(this, anchors: Buf<Bytes>): RedisConfig = this.copy(caAnchors = anchors)
+fun RedisConfig.withConnectTimeoutMs(this, ms: U64): RedisConfig = this.copy(connectTimeoutMs = ms)
+fun RedisConfig.withCommandTimeoutMs(this, ms: U64): RedisConfig = this.copy(commandTimeoutMs = ms)
+
+private fun redisHexVal(c: U8): U8 {
+  if (c >= 48u8 && c <= 57u8) { return c - 48u8 }
+  if (c >= 65u8 && c <= 70u8) { return c - 55u8 }
+  if (c >= 97u8 && c <= 102u8) { return c - 87u8 }
+  255u8
+}
+
+// Percent-decode a URL component (`%XX` -> byte).
+fun urlPercentDecode(raw: &Bytes): Result<String, String> {
+  var out = Bytes.withCapacity(raw.len)
+  var i = 0u64
+  while (i < raw.len) decreases (raw.len - i) {
+    if (raw[i] == 37u8) {
+      if (i + 2u64 >= raw.len) { return Err("invalid percent-encoding in Redis URL") }
+      val hi = redisHexVal(raw[i + 1u64])
+      val lo = redisHexVal(raw[i + 2u64])
+      if (hi == 255u8 || lo == 255u8) { return Err("invalid hex digit in percent-encoding") }
+      out.push((hi << 4) | lo)
+      i = i + 3u64
+    } else {
+      out.push(raw[i])
+      i = i + 1u64
+    }
+  }
+  val s = String.fromUtf8(out)
+  if (s == null) { return Err("URL component is not valid UTF-8") }
+  Ok(s)
+}
+
+private fun cfgBytesStartsWith(b: &Bytes, prefix: &Bytes): Bool {
+  if (b.len < prefix.len) { return false }
+  for (i in 0u64 until prefix.len) {
+    if (b[i] != prefix[i]) { return false }
+  }
+  true
+}
+
+private fun cfgSliceBytes(b: &Bytes, from: U64, to: U64): Bytes {
+  var out = Bytes.withCapacity(if (to > from) { to - from } else { 0u64 })
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    out.push(b[i])
+    i = i + 1u64
+  }
+  out
+}
+
+private fun cfgFindByteIn(b: &Bytes, from: U64, to: U64, needle: U8): U64 {
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    if (b[i] == needle) { return i }
+    i = i + 1u64
+  }
+  to
+}
+
+private fun cfgFindLastByteIn(b: &Bytes, from: U64, to: U64, needle: U8): U64 {
+  var found = to
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    if (b[i] == needle) { found = i }
+    i = i + 1u64
+  }
+  found
+}
+
+private fun parsePortStr(s: &String): Result<U64, String> {
+  val pr = parseU64(s, 10u32)
+  val p = when (pr) {
+    is Ok -> pr.value
+    is Err -> return Err("invalid port number: $s")
+  }
+  if (p == 0u64 || p > 65535u64) { return Err("port out of range: $p") }
+  Ok(p)
+}
+
+private fun parseBoolStr(s: &String): Result<Bool, String> {
+  if (s == "true" || s == "1" || s == "yes") { return Ok(true) }
+  if (s == "false" || s == "0" || s == "no") { return Ok(false) }
+  Err("invalid boolean value: $s")
+}
+
+// Parse an IANA Redis connection URL:
+//   redis://[[user]:password@][host][:port][/db][?key=val&...]
+//   rediss://[[user]:password@][host][:port][/db][?key=val&...]
+// Userinfo rules (IANA / redis-rs compatible):
+//   - `user:pass@` -> username="user", password="pass"
+//   - `:pass@`     -> username="", password="pass"
+//   - `pass@`      -> username="", password="pass"
+fun parseRedisUrl(url: &String): Result<RedisConfig, String> {
+  val b = url.utf8
+  var pos = 0u64
+  var cfg = defaultRedisConfig()
+
+  if (cfgBytesStartsWith(b, b"redis://")) {
+    pos = 8u64
+    cfg = cfg.copy(useTls = false)
+  } else if (cfgBytesStartsWith(b, b"rediss://")) {
+    pos = 9u64
+    cfg = cfg.copy(useTls = true)
+  } else {
+    return Err("Redis URL must start with redis:// or rediss://")
+  }
+
+  val qIdx = cfgFindByteIn(b, pos, b.len, 63u8)         // '?'
+  val pathStart = cfgFindByteIn(b, pos, qIdx, 47u8)     // '/'
+  val authEnd = pathStart
+
+  // Split userinfo@hostport using the last '@' in authority
+  val atIdx = cfgFindLastByteIn(b, pos, authEnd, 64u8)
+  var hostStart = pos
+  if (atIdx < authEnd) {
+    val colonIdx = cfgFindByteIn(b, pos, atIdx, 58u8)
+    if (colonIdx < atIdx) {
+      val userRaw = cfgSliceBytes(b, pos, colonIdx)
+      val passRaw = cfgSliceBytes(b, colonIdx + 1u64, atIdx)
+      val user = urlPercentDecode(userRaw)?
+      val pass = urlPercentDecode(passRaw)?
+      cfg = cfg.copy(username = user, password = pass)
+    } else {
+      val passRaw = cfgSliceBytes(b, pos, atIdx)
+      val pass = urlPercentDecode(passRaw)?
+      cfg = cfg.copy(username = "", password = pass)
+    }
+    hostStart = atIdx + 1u64
+  }
+
+  // Parse host[:port] (including bracketed IPv6 [::1]:6379)
+  if (hostStart < authEnd) {
+    if (b[hostStart] == 91u8) {
+      val closeBracket = cfgFindByteIn(b, hostStart + 1u64, authEnd, 93u8)
+      if (closeBracket >= authEnd) { return Err("unterminated IPv6 host bracket in Redis URL") }
+      val hostStr = urlPercentDecode(cfgSliceBytes(b, hostStart + 1u64, closeBracket))?
+      if (hostStr.utf8.len > 0u64) { cfg = cfg.copy(host = hostStr) }
+      if (closeBracket + 1u64 < authEnd) {
+        if (b[closeBracket + 1u64] != 58u8) { return Err("unexpected character after IPv6 host") }
+        val portStr = String.fromUtf8(cfgSliceBytes(b, closeBracket + 2u64, authEnd)) ?: return Err("invalid port")
+        val p = parsePortStr(portStr)?
+        cfg = cfg.copy(port = p)
+      }
+    } else {
+      val colonIdx = cfgFindByteIn(b, hostStart, authEnd, 58u8)
+      if (colonIdx > hostStart) {
+        val hostStr = urlPercentDecode(cfgSliceBytes(b, hostStart, colonIdx))?
+        if (hostStr.utf8.len > 0u64) { cfg = cfg.copy(host = hostStr) }
+      }
+      if (colonIdx < authEnd) {
+        val portRaw = cfgSliceBytes(b, colonIdx + 1u64, authEnd)
+        if (portRaw.len > 0u64) {
+          val portStr = String.fromUtf8(portRaw) ?: return Err("invalid port")
+          val p = parsePortStr(portStr)?
+          cfg = cfg.copy(port = p)
+        }
+      }
+    }
+  }
+
+  // Parse /db path component
+  if (pathStart < qIdx && pathStart + 1u64 < qIdx) {
+    val dbRaw = cfgSliceBytes(b, pathStart + 1u64, qIdx)
+    val dbStr = urlPercentDecode(dbRaw)?
+    if (dbStr.utf8.len > 0u64) {
+      val dr = parseU64(dbStr, 10u32)
+      val dbNum = when (dr) {
+        is Ok -> dr.value
+        is Err -> return Err("invalid Redis database index: $dbStr")
+      }
+      cfg = cfg.copy(db = dbNum)
+    }
+  }
+
+  // Parse query parameters (?k=v&k2=v2)
+  if (qIdx < b.len) {
+    var qi = qIdx + 1u64
+    while (qi < b.len) decreases (b.len - qi) {
+      val amp = cfgFindByteIn(b, qi, b.len, 38u8)
+      val eq = cfgFindByteIn(b, qi, amp, 61u8)
+      if (eq < amp) {
+        val k = urlPercentDecode(cfgSliceBytes(b, qi, eq))?
+        val v = urlPercentDecode(cfgSliceBytes(b, eq + 1u64, amp))?
+        if (k == "db") {
+          val dr = parseU64(v, 10u32)
+          val dbNum = when (dr) {
+            is Ok -> dr.value
+            is Err -> return Err("invalid db query param: $v")
+          }
+          cfg = cfg.copy(db = dbNum)
+        } else if (k == "protocol") {
+          if (v == "3" || v == "resp3") {
+            cfg = cfg.copy(useResp3 = true)
+          } else if (v == "2" || v == "resp2") {
+            cfg = cfg.copy(useResp3 = false)
+          } else {
+            return Err("unsupported protocol version: $v")
+          }
+        } else if (k == "resp3") {
+          val bv = parseBoolStr(v)?
+          cfg = cfg.copy(useResp3 = bv)
+        } else if (k == "tls") {
+          val bv = parseBoolStr(v)?
+          cfg = cfg.copy(useTls = bv)
+        } else if (k == "client_name") {
+          cfg = cfg.copy(clientName = v)
+        } else if (k == "connect_timeout") {
+          val sr = parseU64(v, 10u32)
+          val secs = when (sr) {
+            is Ok -> sr.value
+            is Err -> return Err("invalid connect_timeout: $v")
+          }
+          cfg = cfg.copy(connectTimeoutMs = secs * 1000u64)
+        } else if (k == "connect_timeout_ms") {
+          val mr = parseU64(v, 10u32)
+          val ms = when (mr) {
+            is Ok -> mr.value
+            is Err -> return Err("invalid connect_timeout_ms: $v")
+          }
+          cfg = cfg.copy(connectTimeoutMs = ms)
+        } else if (k == "command_timeout_ms" || k == "timeout_ms") {
+          val mr = parseU64(v, 10u32)
+          val ms = when (mr) {
+            is Ok -> mr.value
+            is Err -> return Err("invalid command_timeout_ms: $v")
+          }
+          cfg = cfg.copy(commandTimeoutMs = ms)
+        } else if (k == "user" || k == "username") {
+          cfg = cfg.copy(username = v)
+        } else if (k == "password") {
+          cfg = cfg.copy(password = v)
+        }
+      }
+      qi = if (amp < b.len) { amp + 1u64 } else { b.len }
+    }
+  }
+
+  Ok(cfg)
+}
+
+// Format a RedisConfig safely with password redacted.
+fun RedisConfig.displaySafe(&this): String {
+  var sb = stringBuilder()
+  sb.add(if (this.useTls) { "rediss://" } else { "redis://" })
+  if (this.username.utf8.len > 0u64) {
+    sb.add(this.username)
+    sb.add("@")
+  }
+  sb.add(this.host)
+  sb.add(":")
+  sb.addU64(this.port)
+  sb.add("/")
+  sb.addU64(this.db)
+  sb.build()
+}

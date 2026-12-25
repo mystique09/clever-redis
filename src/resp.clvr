@@ -1,0 +1,671 @@
+package clever_redis
+
+import std.strings.{fromUtf8Lossy, parseF64, parseI64, stringBuilder}
+
+// Complete RESP2 & RESP3 wire encoder and streaming incremental decoder (pure CleverLang).
+// Spec: https://redis.io/docs/latest/develop/reference/protocol-spec/
+
+private const RESP_MAX_DEPTH: U64 = 64u64
+private const RESP_CR: U8 = 13u8
+private const RESP_LF: U8 = 10u8
+
+// Flat validated RESP sequence backing Array, Set, and Push values (supports arbitrary nesting).
+data RespSeq(
+  val raw: Bytes,
+  val offsets: Buf<U64>
+)
+
+// Flat validated RESP key-value map backing RESP3 Map values (supports arbitrary nesting).
+data RespMap(
+  val raw: Bytes,
+  val keyOffsets: Buf<U64>,
+  val valOffsets: Buf<U64>
+)
+
+enum RespValue {
+  SimpleString(val text: String),
+  SimpleError(val text: String),
+  Integer(val value: I64),
+  Null,
+  BulkString(val payload: Bytes),
+  Array(val items: RespSeq),
+  Boolean(val value: Bool),
+  Double(val value: F64),
+  BigNumber(val digits: String),
+  Map(val entries: RespMap),
+  Set(val items: RespSeq),
+  Push(val items: RespSeq)
+}
+
+enum RespDecodeResult {
+  Incomplete,
+  Frame(val value: RespValue, val nextPos: U64),
+  ProtocolError(val reason: String)
+}
+
+// ---- RespSeq & RespMap constructors / helpers ---------------------------------------------
+
+fun respSeqEmpty(): RespSeq = RespSeq(Bytes(), Buf<U64>())
+fun respMapEmpty(): RespMap = RespMap(Bytes(), Buf<U64>(), Buf<U64>())
+
+fun RespSeq.clone(&this): RespSeq = RespSeq(this.raw.share(), this.offsets.share())
+fun RespMap.clone(&this): RespMap = RespMap(this.raw.share(), this.keyOffsets.share(), this.valOffsets.share())
+
+fun RespSeq.len(&this): U64 = this.offsets.len
+fun RespMap.len(&this): U64 = this.keyOffsets.len
+
+fun RespSeq.push(&mut this, v: &RespValue) {
+  var raw = this.raw.share()
+  var offs = this.offsets.share()
+  this = respSeqEmpty()
+  offs.push(raw.len)
+  pushRespValue(raw, v)
+  this = RespSeq(raw, offs)
+}
+
+fun RespMap.put(&mut this, key: &RespValue, value: &RespValue) {
+  var raw = this.raw.share()
+  var kOffs = this.keyOffsets.share()
+  var vOffs = this.valOffsets.share()
+  this = respMapEmpty()
+  kOffs.push(raw.len)
+  pushRespValue(raw, key)
+  vOffs.push(raw.len)
+  pushRespValue(raw, value)
+  this = RespMap(raw, kOffs, vOffs)
+}
+
+fun RespSeq.get(&this, idx: U64): RespValue {
+  if (idx >= this.offsets.len) { return RespValue.Null }
+  val dec = tryDecodeResp(this.raw, this.offsets[idx])
+  when (dec) {
+    is RespDecodeResult.Frame -> dec.value.share()
+    else -> RespValue.Null
+  }
+}
+
+fun RespMap.keyAt(&this, idx: U64): RespValue {
+  if (idx >= this.keyOffsets.len) { return RespValue.Null }
+  val dec = tryDecodeResp(this.raw, this.keyOffsets[idx])
+  when (dec) {
+    is RespDecodeResult.Frame -> dec.value.share()
+    else -> RespValue.Null
+  }
+}
+
+fun RespMap.valAt(&this, idx: U64): RespValue {
+  if (idx >= this.valOffsets.len) { return RespValue.Null }
+  val dec = tryDecodeResp(this.raw, this.valOffsets[idx])
+  when (dec) {
+    is RespDecodeResult.Frame -> dec.value.share()
+    else -> RespValue.Null
+  }
+}
+
+// ---- Structural equality ------------------------------------------------------------------
+
+private fun respValueEqDepth(a: &RespValue, b: &RespValue, depth: U64): Bool
+  decreases (depth)
+{
+  if (depth == 0u64) { return false }
+  when (a) {
+    is RespValue.SimpleString -> when (b) { is RespValue.SimpleString -> a.text == b.text; else -> false }
+    is RespValue.SimpleError -> when (b) { is RespValue.SimpleError -> a.text == b.text; else -> false }
+    is RespValue.Integer -> when (b) { is RespValue.Integer -> a.value == b.value; else -> false }
+    is RespValue.Null -> when (b) { is RespValue.Null -> true; else -> false }
+    is RespValue.BulkString -> when (b) { is RespValue.BulkString -> a.payload == b.payload; else -> false }
+    is RespValue.Array -> when (b) {
+      is RespValue.Array -> {
+        if (a.items.offsets.len != b.items.offsets.len) { return false }
+        for (i in 0u64 until a.items.offsets.len) {
+          val va = a.items.get(i)
+          val vb = b.items.get(i)
+          if (!respValueEqDepth(va, vb, depth - 1u64)) { return false }
+        }
+        true
+      }
+      else -> false
+    }
+    is RespValue.Boolean -> when (b) { is RespValue.Boolean -> a.value == b.value; else -> false }
+    is RespValue.Double -> when (b) { is RespValue.Double -> a.value.toBits() == b.value.toBits(); else -> false }
+    is RespValue.BigNumber -> when (b) { is RespValue.BigNumber -> a.digits == b.digits; else -> false }
+    is RespValue.Map -> when (b) {
+      is RespValue.Map -> {
+        if (a.entries.keyOffsets.len != b.entries.keyOffsets.len) { return false }
+        for (i in 0u64 until a.entries.keyOffsets.len) {
+          val ka = a.entries.keyAt(i)
+          val kb = b.entries.keyAt(i)
+          if (!respValueEqDepth(ka, kb, depth - 1u64)) { return false }
+          val va = a.entries.valAt(i)
+          val vb = b.entries.valAt(i)
+          if (!respValueEqDepth(va, vb, depth - 1u64)) { return false }
+        }
+        true
+      }
+      else -> false
+    }
+    is RespValue.Set -> when (b) {
+      is RespValue.Set -> {
+        if (a.items.offsets.len != b.items.offsets.len) { return false }
+        for (i in 0u64 until a.items.offsets.len) {
+          val va = a.items.get(i)
+          val vb = b.items.get(i)
+          if (!respValueEqDepth(va, vb, depth - 1u64)) { return false }
+        }
+        true
+      }
+      else -> false
+    }
+    is RespValue.Push -> when (b) {
+      is RespValue.Push -> {
+        if (a.items.offsets.len != b.items.offsets.len) { return false }
+        for (i in 0u64 until a.items.offsets.len) {
+          val va = a.items.get(i)
+          val vb = b.items.get(i)
+          if (!respValueEqDepth(va, vb, depth - 1u64)) { return false }
+        }
+        true
+      }
+      else -> false
+    }
+  }
+}
+
+impl Eq for RespSeq {
+  fun eq(&this, other: &RespSeq): Bool =
+    respValueEqDepth(RespValue.Array(this.clone()), RespValue.Array(other.clone()), RESP_MAX_DEPTH)
+}
+
+impl Eq for RespMap {
+  fun eq(&this, other: &RespMap): Bool =
+    respValueEqDepth(RespValue.Map(this.clone()), RespValue.Map(other.clone()), RESP_MAX_DEPTH)
+}
+
+impl Eq for RespValue {
+  fun eq(&this, other: &RespValue): Bool = respValueEqDepth(this, other, RESP_MAX_DEPTH)
+}
+
+impl Eq for RespDecodeResult {
+  fun eq(&this, other: &RespDecodeResult): Bool = when (this) {
+    is RespDecodeResult.Incomplete -> when (other) { is RespDecodeResult.Incomplete -> true; else -> false }
+    is RespDecodeResult.Frame -> when (other) {
+      is RespDecodeResult.Frame -> this.nextPos == other.nextPos && this.value == other.value
+      else -> false
+    }
+    is RespDecodeResult.ProtocolError -> when (other) {
+      is RespDecodeResult.ProtocolError -> this.reason == other.reason
+      else -> false
+    }
+  }
+}
+
+// ---- Wire encoders ------------------------------------------------------------------------
+
+private fun pushCrlf(out: &mut Buf<U8>) {
+  out.push(RESP_CR)
+  out.push(RESP_LF)
+}
+
+private fun pushU64Ascii(out: &mut Buf<U8>, n: U64) {
+  var sb = stringBuilder()
+  sb.addU64(n)
+  out.append(sb.build().utf8)
+}
+
+private fun pushI64Ascii(out: &mut Buf<U8>, n: I64) {
+  var sb = stringBuilder()
+  sb.addI64(n)
+  out.append(sb.build().utf8)
+}
+
+private fun pushF64Ascii(out: &mut Buf<U8>, v: F64) {
+  val bits = v.toBits()
+  val exp = (bits >> 52) & 0x7ffu64
+  val frac = bits & 0xfffffffffffffu64
+  val neg = (bits >> 63) != 0u64
+  if (exp == 0x7ffu64) {
+    if (frac != 0u64) {
+      out.append(b"nan")
+    } else if (neg) {
+      out.append(b"-inf")
+    } else {
+      out.append(b"inf")
+    }
+    return
+  }
+  var sb = stringBuilder()
+  sb.addF64(v)
+  out.append(sb.build().utf8)
+}
+
+private fun pushBulkBytes(out: &mut Buf<U8>, payload: &Bytes) {
+  out.push(36u8) // '$'
+  pushU64Ascii(out, payload.len)
+  pushCrlf(out)
+  out.append(payload)
+  pushCrlf(out)
+}
+
+// Append a Redis command (array of bulk strings) directly onto `out`.
+fun appendCommand(out: &mut Buf<U8>, args: &Buf<Bytes>) {
+  out.push(42u8) // '*'
+  pushU64Ascii(out, args.len)
+  pushCrlf(out)
+  for (i in 0u64 until args.len) {
+    pushBulkBytes(out, args[i])
+  }
+}
+
+// Encode a Redis command as a RESP array of bulk strings (`*N\r\n$len\r\n<bytes>\r\n...`).
+fun encodeCommand(args: &Buf<Bytes>): Bytes {
+  var out = Bytes.withCapacity(32u64 + args.len * 16u64)
+  appendCommand(out, args)
+  out
+}
+
+private fun strToBytesResp(s: &String): Bytes {
+  var out = Bytes.withCapacity(s.utf8.len)
+  out.append(s.utf8)
+  out
+}
+
+// Convenience encoder for string command arguments.
+fun encodeCommandStr(args: &Buf<String>): Bytes {
+  var raw = Buf<Bytes>()
+  for (i in 0u64 until args.len) {
+    raw.push(strToBytesResp(args[i]))
+  }
+  encodeCommand(raw)
+}
+
+// Encode an inline Redis command (`<line>\r\n`).
+fun encodeInline(line: &String): Bytes {
+  var out = Bytes.withCapacity(line.utf8.len + 2u64)
+  out.append(line.utf8)
+  pushCrlf(out)
+  out
+}
+
+// Append any RESP2/RESP3 `RespValue` to `out`.
+fun pushRespValue(out: &mut Buf<U8>, v: &RespValue) {
+  when (v) {
+    is RespValue.SimpleString -> {
+      out.push(43u8) // '+'
+      out.append(v.text.utf8)
+      pushCrlf(out)
+    }
+    is RespValue.SimpleError -> {
+      out.push(45u8) // '-'
+      out.append(v.text.utf8)
+      pushCrlf(out)
+    }
+    is RespValue.Integer -> {
+      out.push(58u8) // ':'
+      pushI64Ascii(out, v.value)
+      pushCrlf(out)
+    }
+    is RespValue.Null -> {
+      out.push(95u8) // '_' (RESP3 Null)
+      pushCrlf(out)
+    }
+    is RespValue.BulkString -> {
+      pushBulkBytes(out, v.payload)
+    }
+    is RespValue.Array -> {
+      out.push(42u8) // '*'
+      pushU64Ascii(out, v.items.offsets.len)
+      pushCrlf(out)
+      out.append(v.items.raw)
+    }
+    is RespValue.Boolean -> {
+      out.push(35u8) // '#'
+      out.push(if (v.value) { 116u8 } else { 102u8 }) // 't' or 'f'
+      pushCrlf(out)
+    }
+    is RespValue.Double -> {
+      out.push(44u8) // ','
+      pushF64Ascii(out, v.value)
+      pushCrlf(out)
+    }
+    is RespValue.BigNumber -> {
+      out.push(40u8) // '('
+      out.append(v.digits.utf8)
+      pushCrlf(out)
+    }
+    is RespValue.Map -> {
+      out.push(37u8) // '%'
+      pushU64Ascii(out, v.entries.keyOffsets.len)
+      pushCrlf(out)
+      out.append(v.entries.raw)
+    }
+    is RespValue.Set -> {
+      out.push(126u8) // '~'
+      pushU64Ascii(out, v.items.offsets.len)
+      pushCrlf(out)
+      out.append(v.items.raw)
+    }
+    is RespValue.Push -> {
+      out.push(62u8) // '>'
+      pushU64Ascii(out, v.items.offsets.len)
+      pushCrlf(out)
+      out.append(v.items.raw)
+    }
+  }
+}
+
+// Serialize any RESP2/RESP3 `RespValue` to wire bytes.
+fun encodeRespValue(v: &RespValue): Bytes {
+  var out = Bytes.withCapacity(32u64)
+  pushRespValue(out, v)
+  out
+}
+
+// ---- Streaming incremental RESP2/RESP3 decoder --------------------------------------------
+
+private data LineSpan(val start: U64, val end: U64, val nextPos: U64)
+
+private fun copyRespSlice(b: &Bytes, from: U64, to: U64): Bytes {
+  var out = Bytes.withCapacity(if (to > from) { to - from } else { 0u64 })
+  var i = from
+  while (i < to && i < b.len) decreases (b.len - i) {
+    out.push(b[i])
+    i = i + 1u64
+  }
+  out
+}
+
+// Find `\r\n` starting at `pos`. Returns `null` if incomplete.
+private fun findCrlfLine(buf: &Bytes, pos: U64): LineSpan? {
+  var i = pos
+  while (i + 1u64 < buf.len) decreases (buf.len - i) {
+    if (buf[i] == RESP_CR && buf[i + 1u64] == RESP_LF) {
+      return LineSpan(pos, i, i + 2u64)
+    }
+    i = i + 1u64
+  }
+  null
+}
+
+private fun parseLineI64(buf: &Bytes, start: U64, end: U64): Result<I64, String> {
+  if (end <= start) { return Err("empty RESP integer line") }
+  val s = String.fromUtf8(copyRespSlice(buf, start, end)) ?: return Err("non-UTF8 RESP integer")
+  val r = parseI64(s, 10u32)
+  when (r) {
+    is Ok -> Ok(r.value)
+    is Err -> Err("invalid RESP integer: $s")
+  }
+}
+
+private fun parseRespDoubleStr(s: &String): Result<F64, String> {
+  if (s == "inf" || s == "+inf" || s == "Inf" || s == "+Inf") {
+    return Ok(1.0 / 0.0)
+  }
+  if (s == "-inf" || s == "-Inf") {
+    return Ok(-1.0 / 0.0)
+  }
+  if (s == "nan" || s == "NaN" || s == "-nan" || s == "-NaN") {
+    return Ok(0.0 / 0.0)
+  }
+  val r = parseF64(s)
+  when (r) {
+    is Ok -> Ok(r.value)
+    is Err -> Err("invalid RESP3 double: $s")
+  }
+}
+
+private fun decodeRespDepth(buf: &Bytes, pos: U64, depth: U64): RespDecodeResult
+  decreases (depth)
+{
+  if (depth == 0u64) {
+    return RespDecodeResult.ProtocolError("RESP nesting depth exceeded limit")
+  }
+  if (pos >= buf.len) {
+    return RespDecodeResult.Incomplete
+  }
+
+  val prefix = buf[pos]
+  val line = findCrlfLine(buf, pos + 1u64) ?: return RespDecodeResult.Incomplete
+
+  // '+' SimpleString
+  if (prefix == 43u8) {
+    val text = fromUtf8Lossy(copyRespSlice(buf, line.start, line.end))
+    return RespDecodeResult.Frame(RespValue.SimpleString(text), line.nextPos)
+  }
+
+  // '-' SimpleError
+  if (prefix == 45u8) {
+    val text = fromUtf8Lossy(copyRespSlice(buf, line.start, line.end))
+    return RespDecodeResult.Frame(RespValue.SimpleError(text), line.nextPos)
+  }
+
+  // ':' Integer
+  if (prefix == 58u8) {
+    val ir = parseLineI64(buf, line.start, line.end)
+    return when (ir) {
+      is Ok -> RespDecodeResult.Frame(RespValue.Integer(ir.value), line.nextPos)
+      is Err -> RespDecodeResult.ProtocolError(ir.error.share())
+    }
+  }
+
+  // '_' RESP3 Null
+  if (prefix == 95u8) {
+    if (line.end != line.start) {
+      return RespDecodeResult.ProtocolError("RESP3 Null must have empty payload before CRLF")
+    }
+    return RespDecodeResult.Frame(RespValue.Null, line.nextPos)
+  }
+
+  // '#' RESP3 Boolean (#t\r\n or #f\r\n)
+  if (prefix == 35u8) {
+    if (line.end - line.start != 1u64) {
+      return RespDecodeResult.ProtocolError("RESP3 Boolean must be single byte 't' or 'f'")
+    }
+    val ch = buf[line.start]
+    if (ch == 116u8) { return RespDecodeResult.Frame(RespValue.Boolean(true), line.nextPos) }
+    if (ch == 102u8) { return RespDecodeResult.Frame(RespValue.Boolean(false), line.nextPos) }
+    return RespDecodeResult.ProtocolError("invalid RESP3 Boolean byte: $ch")
+  }
+
+  // ',' RESP3 Double
+  if (prefix == 44u8) {
+    val s = String.fromUtf8(copyRespSlice(buf, line.start, line.end))
+      ?: return RespDecodeResult.ProtocolError("non-UTF8 RESP3 Double")
+    val dr = parseRespDoubleStr(s)
+    return when (dr) {
+      is Ok -> RespDecodeResult.Frame(RespValue.Double(dr.value), line.nextPos)
+      is Err -> RespDecodeResult.ProtocolError(dr.error.share())
+    }
+  }
+
+  // '(' RESP3 BigNumber
+  if (prefix == 40u8) {
+    if (line.end <= line.start) {
+      return RespDecodeResult.ProtocolError("empty RESP3 BigNumber")
+    }
+    val s = String.fromUtf8(copyRespSlice(buf, line.start, line.end))
+      ?: return RespDecodeResult.ProtocolError("non-UTF8 RESP3 BigNumber")
+    return RespDecodeResult.Frame(RespValue.BigNumber(s), line.nextPos)
+  }
+
+  // '$' BulkString / '!' BlobError / '=' VerbatimString
+  if (prefix == 36u8 || prefix == 33u8 || prefix == 61u8) {
+    val lr = parseLineI64(buf, line.start, line.end)
+    val lenI64 = when (lr) {
+      is Ok -> lr.value
+      is Err -> return RespDecodeResult.ProtocolError(lr.error.share())
+    }
+    if (lenI64 == -1i64 && prefix == 36u8) {
+      return RespDecodeResult.Frame(RespValue.Null, line.nextPos)
+    }
+    if (lenI64 < 0i64) {
+      return RespDecodeResult.ProtocolError("invalid negative bulk length: $lenI64")
+    }
+    val ulen = lenI64.checkedU64()
+    val payloadStart = line.nextPos
+    if (payloadStart + ulen + 2u64 > buf.len) {
+      return RespDecodeResult.Incomplete
+    }
+    if (buf[payloadStart + ulen] != RESP_CR || buf[payloadStart + ulen + 1u64] != RESP_LF) {
+      return RespDecodeResult.ProtocolError("missing CRLF terminator after bulk payload")
+    }
+    val nextPos = payloadStart + ulen + 2u64
+    if (prefix == 33u8) {
+      val msg = fromUtf8Lossy(copyRespSlice(buf, payloadStart, payloadStart + ulen))
+      return RespDecodeResult.Frame(RespValue.SimpleError(msg), nextPos)
+    }
+    if (prefix == 61u8) {
+      // Verbatim string: 3-byte encoding + ':' + data (strip 4-byte prefix if present)
+      val bodyStart = if (ulen >= 4u64 && buf[payloadStart + 3u64] == 58u8) {
+        payloadStart + 4u64
+      } else {
+        payloadStart
+      }
+      return RespDecodeResult.Frame(RespValue.BulkString(copyRespSlice(buf, bodyStart, payloadStart + ulen)), nextPos)
+    }
+    return RespDecodeResult.Frame(RespValue.BulkString(copyRespSlice(buf, payloadStart, payloadStart + ulen)), nextPos)
+  }
+
+  // '*' Array / '~' Set / '>' Push
+  if (prefix == 42u8 || prefix == 126u8 || prefix == 62u8) {
+    val cr = parseLineI64(buf, line.start, line.end)
+    val cntI64 = when (cr) {
+      is Ok -> cr.value
+      is Err -> return RespDecodeResult.ProtocolError(cr.error.share())
+    }
+    if (cntI64 == -1i64 && prefix == 42u8) {
+      return RespDecodeResult.Frame(RespValue.Null, line.nextPos)
+    }
+    if (cntI64 < 0i64) {
+      return RespDecodeResult.ProtocolError("invalid negative aggregate length: $cntI64")
+    }
+    val count = cntI64.checkedU64()
+    var seq = respSeqEmpty()
+    var p = line.nextPos
+    for (i in 0u64 until count) {
+      val elem = decodeRespDepth(buf, p, depth - 1u64)
+      when (elem) {
+        is RespDecodeResult.Incomplete -> return RespDecodeResult.Incomplete
+        is RespDecodeResult.ProtocolError -> return RespDecodeResult.ProtocolError(elem.reason.share())
+        is RespDecodeResult.Frame -> {
+          seq.push(elem.value)
+          p = elem.nextPos
+        }
+      }
+    }
+    val v = if (prefix == 42u8) {
+      RespValue.Array(seq)
+    } else if (prefix == 126u8) {
+      RespValue.Set(seq)
+    } else {
+      RespValue.Push(seq)
+    }
+    return RespDecodeResult.Frame(v, p)
+  }
+
+  // '%' RESP3 Map / '|' RESP3 Attributes (skip attributes and decode following reply)
+  if (prefix == 37u8 || prefix == 124u8) {
+    val cr = parseLineI64(buf, line.start, line.end)
+    val cntI64 = when (cr) {
+      is Ok -> cr.value
+      is Err -> return RespDecodeResult.ProtocolError(cr.error.share())
+    }
+    if (cntI64 < 0i64) {
+      return RespDecodeResult.ProtocolError("invalid negative map length: $cntI64")
+    }
+    val count = cntI64.checkedU64()
+    var m = respMapEmpty()
+    var p = line.nextPos
+    for (i in 0u64 until count) {
+      val kRes = decodeRespDepth(buf, p, depth - 1u64)
+      val kVal = when (kRes) {
+        is RespDecodeResult.Incomplete -> return RespDecodeResult.Incomplete
+        is RespDecodeResult.ProtocolError -> return RespDecodeResult.ProtocolError(kRes.reason.share())
+        is RespDecodeResult.Frame -> {
+          p = kRes.nextPos
+          kRes.value.share()
+        }
+      }
+      val vRes = decodeRespDepth(buf, p, depth - 1u64)
+      val vVal = when (vRes) {
+        is RespDecodeResult.Incomplete -> return RespDecodeResult.Incomplete
+        is RespDecodeResult.ProtocolError -> return RespDecodeResult.ProtocolError(vRes.reason.share())
+        is RespDecodeResult.Frame -> {
+          p = vRes.nextPos
+          vRes.value.share()
+        }
+      }
+      m.put(kVal, vVal)
+    }
+    if (prefix == 124u8) {
+      return decodeRespDepth(buf, p, depth - 1u64)
+    }
+    return RespDecodeResult.Frame(RespValue.Map(m), p)
+  }
+
+  RespDecodeResult.ProtocolError("unknown RESP type prefix byte: $prefix")
+}
+
+// Decode a single RESP2/RESP3 frame starting at `pos` inside `buf`.
+// Returns `RespDecodeResult.Incomplete` if more bytes are required.
+fun tryDecodeResp(buf: &Bytes, pos: U64): RespDecodeResult =
+  decodeRespDepth(buf, pos, RESP_MAX_DEPTH)
+
+// ---- Convenience extractors on RespValue --------------------------------------------------
+
+fun RespValue.isNull(&this): Bool = when (this) {
+  is RespValue.Null -> true
+  else -> false
+}
+
+fun RespValue.asError(&this): String? = when (this) {
+  is RespValue.SimpleError -> this.text.share()
+  else -> null
+}
+
+fun RespValue.asBytes(&this): Bytes? = when (this) {
+  is RespValue.BulkString -> this.payload.share()
+  is RespValue.SimpleString -> strToBytesResp(this.text)
+  else -> null
+}
+
+fun RespValue.asString(&this): String? = when (this) {
+  is RespValue.SimpleString -> this.text.share()
+  is RespValue.BulkString -> fromUtf8Lossy(this.payload)
+  is RespValue.BigNumber -> this.digits.share()
+  else -> null
+}
+
+fun RespValue.asI64(&this): I64? = when (this) {
+  is RespValue.Integer -> this.value
+  is RespValue.BulkString -> {
+    val s = String.fromUtf8(this.payload.share()) ?: return null
+    val r = parseI64(s, 10u32)
+    when (r) { is Ok -> r.value; is Err -> null }
+  }
+  is RespValue.SimpleString -> {
+    val r = parseI64(this.text, 10u32)
+    when (r) { is Ok -> r.value; is Err -> null }
+  }
+  else -> null
+}
+
+fun RespValue.asF64(&this): F64? = when (this) {
+  is RespValue.Double -> this.value
+  is RespValue.Integer -> this.value.toF64()
+  is RespValue.BulkString -> {
+    val s = String.fromUtf8(this.payload.share()) ?: return null
+    val r = parseRespDoubleStr(s)
+    when (r) { is Ok -> r.value; is Err -> null }
+  }
+  is RespValue.SimpleString -> {
+    val r = parseRespDoubleStr(this.text)
+    when (r) { is Ok -> r.value; is Err -> null }
+  }
+  else -> null
+}
+
+fun RespValue.asBool(&this): Bool? = when (this) {
+  is RespValue.Boolean -> this.value
+  is RespValue.Integer -> this.value != 0i64
+  else -> null
+}

@@ -1,0 +1,12 @@
+/build/
+/target/
+*.exe
+*.c
+*.o
+*.obj
+*.pdb
+*.wasm
+*.mjs
+.redis-test-data/
+/.redis-test-data/
+clever.lock
