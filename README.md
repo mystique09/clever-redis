@@ -1,5 +1,8 @@
 # clever-redis
 
+> [!WARNING]
+> **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements a custom pure-CleverLang RESP2/RESP3 client over a pure-CleverLang TLS 1.3 stack that has not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
+
 A pure-CleverLang Redis RESP2 & RESP3 client library (**v0.2.0**) with **`0 unsafe`**, **`0 extern`**, and zero third-party I/O capabilities (`caps = []` on all dependencies).
 
 ## Features
