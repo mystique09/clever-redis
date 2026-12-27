@@ -514,10 +514,10 @@ private fun runSuite(net: &mut Net, rng: &mut Rng, out: &mut Out, url: &String):
   0u64
 }
 
-fun main(io: Io): U64 {
+fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var out = io.out
   val url = "redis://:clever_secret@127.0.0.1:56380/0"
-  runSuite(net, rng, out, url)
+  runSuite(net, rng, out, url).truncU8()
 }
