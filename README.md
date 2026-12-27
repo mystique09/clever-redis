@@ -1,4 +1,4 @@
-# clever-redis
+# clever-redis (`v0.2.0`)
 
 > [!WARNING]
 > **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and implements a custom pure-CleverLang RESP2/RESP3 client over a pure-CleverLang TLS 1.3 stack that has not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
@@ -27,7 +27,7 @@ A pure-CleverLang Redis RESP2 & RESP3 client library (**v0.2.0**) with **`0 unsa
 - **Connection Pool & Builder (`src/pool.clvr`)**: `RedisPool` + fluent `redisPoolBuilder(cfg)` / `redisPoolBuilderFromUrl(url)` with `.maxSize(16u64)`, `.testOnAcquire(true)`, warm LIFO reuse, and automatic eviction of broken or Pub/Sub connections.
 - **`suspend` Async Transport & Client (`src/async_client.clvr`)**:
   - M:N non-blocking async I/O over CleverLang's `Net.connectAsync` / `Net.recvAsync` / `Net.sendAllAsync` (supporting both TCP and TLS 1.3): `redisConnectAsync`, `redisConnectUrlAsync`, `RedisConfigBuilder.connectAsync`, `RedisClient.cmdAsync`, `getAsync`, `setAsync`, `setWithAsync`, `RedisPipeline.execAsync`, `RedisPipeline.execTypedAsync`, `closeAsync`.
-- **Specification Laws (`src/laws.clvr`)**: Property-based & deterministic laws for RESP2/RESP3 roundtrips, binary safety, URL parsing, `RedisConfigBuilder`, `RedisPoolBuilder`, `SetOpts`, `RedisPipeline`, `RedisPipelineResult`, and `RedisScanPage` decoding.
+- **Specification Laws (`src/laws.clvr`)**: 27 custom property-based & deterministic laws (`147` total with prelude/std, `0` failed) covering RESP2/RESP3 roundtrips, binary safety, URL parsing, `RedisConfigBuilder`, `RedisPoolBuilder`, `SetOpts`, `RedisPipeline`, `RedisPipelineResult`, and `RedisScanPage` decoding.
 
 ## Quickstart
 
@@ -152,4 +152,8 @@ clever c examples/integration_test.clvr --exe --via-c -o redis_itest
 ### Windows / Linux Notes
 
 - **Linux / macOS**: `clever c examples/integration_test.clvr --exe --via-c -o redis_itest` links directly against CleverLang's bundled POSIX `Net` runtime.
-- **Windows**: Set `$env:CLEVER_CACHE = "$env:USERPROFILE\.clever"` when calling `clever`. CleverLang 0.4.3's bundled `runtime/clever_io.c` targets POSIX sockets, so `clever check`, `clever test`, and `clever c --caps=host` run natively on Windows; to run a native Windows binary using `Net`, compile the `--caps=host` C output with a Winsock2 host harness (linked with `-lws2_32 -lbcrypt`).
+- **Windows**: Set `$env:CLEVER_CACHE = "$HOME\.clever"` when calling `clever`. CleverLang 0.4.3's bundled `runtime/clever_io.c` targets POSIX sockets, so `clever check`, `clever test`, and `clever c --caps=host` run natively on Windows; to run a native Windows binary using `Net`, compile the `--caps=host` C output with a Winsock2 host harness (linked with `-lws2_32 -lbcrypt`).
+
+## License
+
+Licensed under the [MIT License](LICENSE).
